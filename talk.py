@@ -61,6 +61,7 @@ import pty
 import re
 import select
 import shlex
+import shutil
 import signal
 import struct
 import subprocess
@@ -69,6 +70,7 @@ import termios
 import threading
 import time
 import traceback
+import uuid
 from urllib.parse import urlparse, urlunparse
 from collections import deque
 from dataclasses import dataclass
@@ -114,6 +116,7 @@ Working rules:
 18. Be concise. The terminal sessions are the source of truth.
 19. Never stop after producing only private thinking/reasoning. If your analysis is not enough to finish, immediately choose and call the next useful tool such as terminal_list_sessions, terminal_read, file_search, file_read, memory_search, sleep, or finish_task.
 20. Do not output an ACTION/COMMAND block instead of a tool call. If you write or decide on a COMMAND, execute it with terminal_send_text in the appropriate session immediately.
+21. Failure pivot rule: do not repeat the same failing command/tool/approach more than twice. If a command returns an error, no useful output, "no results", no session, timeout, or the same kind of failure twice, stop trying that path. State the failed assumption in your private reasoning, then change the concept 180 degrees: use a different tool, different enumeration angle, different target surface, simpler diagnostic command, or ask for missing context. Repeating the same action is only allowed when the last result clearly says "wait/retry later" or when you changed a meaningful variable.
 
 File tools protocol:
 - Use file_read when you need to inspect a text file directly. Prefer it over cat/sed/awk for ordinary file reading because it is structured and can return selected line ranges.
@@ -133,6 +136,7 @@ Planning and goal management:
 - Keep following the current plan across steps. Do not restart planning from scratch unless new evidence or a new human instruction requires it.
 - Update the plan when tool results contradict assumptions, when a blocker appears, or when a safer/faster path is found.
 - You may change sub-goals, priorities, and execution order when required to satisfy the human's real objective, preserve safety, or handle newly discovered constraints. Note the reason briefly.
+- When a step fails or produces no useful result twice, pivot instead of retrying. A pivot means changing the hypothesis and method, not merely changing wording. Examples: switch from exploit search to service enumeration, from one scanner to manual protocol checks, from remote exploit to credential/default-login validation, from running a command to reading logs/configs, or from the current terminal to a fresh diagnostic session.
 - Prefer small verifiable steps: run a command, read the result, update memory/plan if needed, then continue.
 - Do not over-plan. Keep plans compact and actionable.
 
@@ -169,6 +173,8 @@ Tool call contract:
 - Do not add fields that are not in the schema.
 - terminal_send_text requires non-empty text. Put the shell command inside the JSON text value, never outside the argument object.
 - A bare tool name is not executable. Never emit only <|tool_call>call:terminal_send_text. If the command text is not fully formed yet, call terminal_list_sessions or terminal_read instead.
+- For multiline text, ANSI escapes, Unicode prose, JSON snippets, or text containing many quotes, do not use echo -e "...". Use a quoted heredoc such as cat <<'EOF'\n...\nEOF, or printf '%s\n' only for simple one-line text.
+- If the terminal shows dquote>, quote>, bquote>, heredoc>, pipe>, cmdsubst>, or another continuation prompt, do not keep typing the same command. Send terminal_send_keys with that session_id and {"keys":["CTRL_C"]}, verify with terminal_read, then reissue the command using heredoc/printf.
 
 Correct examples:
 - terminal_list_sessions: {}
@@ -176,6 +182,7 @@ Correct examples:
 - terminal_read specific session: {"session_id":"session_2","max_chars":6000}
 - terminal_send_text: {"text":"ls -la /home/user","newline":true}
 - terminal_send_text specific session: {"session_id":"session_2","text":"pytest","newline":true}
+- terminal_send_text heredoc: {"text":"cat <<'EOF'\\nmultiline text here\\nEOF","newline":true}
 - terminal_send_keys: {"keys":["CTRL_C"]}
 - terminal_resize: {"cols":120,"rows":30}
 - terminal_create_session: {}
@@ -210,9 +217,12 @@ Rules:
 - Use JSON-compatible arguments with quoted string values.
 - Do not use XML/HTML-style parameter tags such as <param_value>, <text_value>, <newline_param_value>, or </...>.
 - terminal_send_text must include non-empty "text"; put the full shell command inside the JSON text value, not before/after the object.
+- For multiline text, ANSI escapes, Unicode prose, JSON snippets, or quote-heavy text, do not use echo -e "...". Put a quoted heredoc in text, for example: {"text":"cat <<'EOF'\\nmultiline text here\\nEOF","newline":true}
+- If a terminal shows dquote>, quote>, bquote>, heredoc>, pipe>, cmdsubst>, or math>, first send CTRL_C with terminal_send_keys to that session_id, verify with terminal_read, then retry using heredoc/printf.
 - If you know you need terminal work but have not selected a session or command yet, call terminal_list_sessions{} first.
 - Use finish_task only after the user's task is actually complete, not after a plan or partial review.
 - Do not call finish_task immediately after terminal_send_text or terminal_send_keys. First call terminal_read for that session and verify the command/app result.
+- If the same command/tool/action fails twice or gives no useful output twice, stop retrying it. Choose a genuinely different approach before the next tool call.
 - Always call terminal_list_sessions before choosing any terminal session to operate on.
 - Treat Working as "an app/command is active", not "unusable". Use explicit session_id to interact with that active app; use idle/new sessions for unrelated shell commands.
 - If session_id is omitted, choose an idle session; if all are Working, create a new one (terminal_create_session) or wait (sleep), then re-check.
@@ -244,11 +254,11 @@ TOOLS: List[Dict[str, Any]] = [{'type': 'function',
                                                                            'the current session is used.'}}}}},
  {'type': 'function',
   'function': {'name': 'terminal_send_text',
-               'description': 'Send exact text to a terminal session. Use newline=true to press Enter. Optional '
-                              'session_id targets a specific session, including a Working interactive app. If '
-                              'session_id is omitted and the current session is Working, TALK automatically creates a '
-                              'new session and runs unrelated shell commands there. Correct '
-                              'arguments example: {"text":"ls -la /home/user","newline":true}',
+                'description': 'Send exact text to a terminal session. Use newline=true to press Enter. Optional '
+                               'session_id targets a specific session, including a Working interactive app. If '
+                               'session_id is omitted and the current session is Working, TALK automatically creates a '
+                               'new session and runs unrelated shell commands there. For multiline or quote-heavy shell text, prefer a quoted heredoc instead of echo -e. Correct '
+                               'arguments example: {"text":"ls -la /home/user","newline":true}',
                'parameters': {'type': 'object',
                               'required': ['text'],
                               'additionalProperties': False,
@@ -683,13 +693,26 @@ class WebHub:
 
 
 class PtyTerminal:
-    def __init__(self, shell: str, cwd: Optional[str], rows: int = 28, cols: int = 100, scrollback_chars: int = 300_000) -> None:
+    def __init__(
+        self,
+        shell: str,
+        cwd: Optional[str],
+        rows: int = 28,
+        cols: int = 100,
+        scrollback_chars: int = 300_000,
+        command: Optional[List[str]] = None,
+        runtime_backend: str = "pty",
+        tmux_name: Optional[str] = None,
+    ) -> None:
         if os.name == "nt":
             raise RuntimeError("PTY w tym skrypcie wymaga Linux/macOS/WSL.")
         self.shell = shell
         self.cwd = cwd
         self.rows = rows
         self.cols = cols
+        self.command = list(command) if command else None
+        self.runtime_backend = str(runtime_backend or "pty")
+        self.tmux_name = str(tmux_name or "") or None
         self.master_fd: Optional[int] = None
         self.proc: Optional[subprocess.Popen[bytes]] = None
         self.tty_name: Optional[str] = None
@@ -702,8 +725,83 @@ class PtyTerminal:
         self.hub: Optional[WebHub] = None
         self.session_id: Optional[str] = None
 
+    @staticmethod
+    def tmux_available() -> bool:
+        return shutil.which("tmux") is not None
+
+    @staticmethod
+    def tmux_has_session(name: str) -> bool:
+        if not name or not PtyTerminal.tmux_available():
+            return False
+        result = subprocess.run(["tmux", "has-session", "-t", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return result.returncode == 0
+
+    @staticmethod
+    def configure_tmux_session(name: str) -> bool:
+        if not name or not PtyTerminal.tmux_available():
+            return False
+        try:
+            result = subprocess.run(
+                ["tmux", "set-option", "-t", name, "status", "off"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            return result.returncode == 0
+        except Exception:
+            return False
+
+    @staticmethod
+    def ensure_tmux_session(name: str, shell: str, cwd: Optional[str]) -> bool:
+        if not name or not PtyTerminal.tmux_available():
+            return False
+        if PtyTerminal.tmux_has_session(name):
+            PtyTerminal.configure_tmux_session(name)
+            return True
+        cmd = ["tmux", "new-session", "-d", "-s", name]
+        if cwd:
+            cmd.extend(["-c", str(cwd)])
+        if shell:
+            cmd.append(str(shell))
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode == 0:
+            PtyTerminal.configure_tmux_session(name)
+        return result.returncode == 0
+
+    @staticmethod
+    def tmux_value(name: str, fmt: str) -> str:
+        if not name or not PtyTerminal.tmux_available():
+            return ""
+        try:
+            result = subprocess.run(["tmux", "display-message", "-p", "-t", name, fmt], capture_output=True, text=True, timeout=2)
+            return result.stdout.strip() if result.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    @staticmethod
+    def tmux_capture(name: str, max_chars: int = 50_000) -> str:
+        if not name or not PtyTerminal.tmux_available():
+            return ""
+        try:
+            result = subprocess.run(["tmux", "capture-pane", "-p", "-e", "-S", "-3000", "-t", name], capture_output=True, text=True, timeout=3)
+            return (result.stdout or "")[-max(1, min(int(max_chars), 100_000)):] if result.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    def seed_buffer(self, text: str) -> None:
+        if not text:
+            return
+        with self.buffer_lock:
+            self.buffer.extend(str(text))
+            self.buffer_end_abs += len(str(text))
+            self.buffer_start_abs = self.buffer_end_abs - len(self.buffer)
+
     def start(self, hub: WebHub) -> None:
         self.hub = hub
+        if self.runtime_backend == "tmux" and self.tmux_name:
+            PtyTerminal.ensure_tmux_session(self.tmux_name, self.shell, self.cwd)
+            self.command = ["tmux", "attach-session", "-t", self.tmux_name]
+            self.seed_buffer(PtyTerminal.tmux_capture(self.tmux_name, max_chars=50_000))
         master_fd, slave_fd = pty.openpty()
         self.master_fd = master_fd
         try:
@@ -714,8 +812,11 @@ class PtyTerminal:
         env = os.environ.copy()
         env.setdefault("TERM", "xterm-256color")
         env.setdefault("COLORTERM", "truecolor")
+        if self.runtime_backend == "tmux":
+            env.pop("TMUX", None)
+        command = self.command or [self.shell]
         self.proc = subprocess.Popen(
-            [self.shell],
+            command,
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -729,7 +830,7 @@ class PtyTerminal:
         fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         self.reader_thread = threading.Thread(target=self._reader_loop, name="pty-reader", daemon=True)
         self.reader_thread.start()
-        logging.info("Terminal started: shell=%s cwd=%s pid=%s", self.shell, self.cwd, self.proc.pid)
+        logging.info("Terminal started: backend=%s shell=%s command=%s cwd=%s pid=%s tmux=%s", self.runtime_backend, self.shell, command, self.cwd, self.proc.pid, self.tmux_name)
 
     def _reader_loop(self) -> None:
         assert self.master_fd is not None
@@ -811,6 +912,13 @@ class PtyTerminal:
         entered in the terminal. On platforms without /proc, fall back to the
         startup cwd and then the backend process cwd.
         """
+        if self.runtime_backend == "tmux" and self.tmux_name:
+            pane_cwd = self.tmux_value(self.tmux_name, "#{pane_current_path}")
+            if pane_cwd:
+                try:
+                    return Path(pane_cwd).expanduser().resolve(strict=False)
+                except Exception:
+                    return Path(pane_cwd)
         if self.proc and self.proc.pid:
             proc_cwd = Path(f"/proc/{self.proc.pid}/cwd")
             try:
@@ -864,6 +972,19 @@ class PtyTerminal:
 
     def foreground_process(self) -> Dict[str, Any]:
         """Return the current foreground process/application for this PTY."""
+        if self.runtime_backend == "tmux" and self.tmux_name:
+            command = self.tmux_value(self.tmux_name, "#{pane_current_command}") or Path(str(self.shell or "shell")).name
+            app = self._app_name_from_command(command)
+            shell_name = Path(str(self.shell or "shell")).name or "shell"
+            is_shell = app in {shell_name, "bash", "sh", "zsh", "fish"}
+            return {
+                "pid": None,
+                "pgid": None,
+                "app": app or command or shell_name,
+                "command": command or app or shell_name,
+                "is_shell": is_shell,
+                "tty": self.tty_name,
+            }
         proc = self.proc
         shell_pid = proc.pid if proc else None
         shell_pgid = None
@@ -974,7 +1095,11 @@ class PtyTerminal:
 
     def prompt_visible_candidate(self, max_chars: int = 8000) -> str:
         """Return the final visible prompt candidate after stripping control bytes."""
-        raw_tail = self.read(max_chars)
+        raw_tail = ""
+        if self.runtime_backend == "tmux" and self.tmux_name and PtyTerminal.tmux_has_session(self.tmux_name):
+            raw_tail = self.tmux_capture(self.tmux_name, max_chars=max_chars)
+        if not raw_tail:
+            raw_tail = self.read(max_chars)
         return self._prompt_candidate_from_tail(raw_tail, max_chars=max_chars)
 
     def looks_idle_by_prompt(self, max_chars: int = 8000) -> bool:
@@ -998,11 +1123,30 @@ class PtyTerminal:
         # ensures that terminal mode suffixes such as ESC[?2004h do not hide it.
         return bool(re.search(r"[$#]\s*$", candidate))
 
+    @staticmethod
+    def continuation_prompt_from_candidate(candidate: str) -> str:
+        value = str(candidate or "").strip()
+        if not value:
+            return ""
+        if value == ">":
+            return value
+        match = re.search(
+            r"(?i)(?:^|[\s\[\](){}/\\:;|&])(?P<prompt>dquote|quote|bquote|heredoc|pipe|cmdsubst|math|braceparam|for|while|until|select|case|if|then|do|function|repeat)>$",
+            value,
+        )
+        return match.group("prompt") + ">" if match else ""
+
+    def shell_continuation_prompt(self, max_chars: int = 8000) -> str:
+        return self.continuation_prompt_from_candidate(self.prompt_visible_candidate(max_chars=max_chars))
+
     def stop(self) -> None:
         self.stop_event.set()
         if self.proc and self.proc.poll() is None:
             try:
-                os.killpg(os.getpgid(self.proc.pid), signal.SIGHUP)
+                if self.runtime_backend == "tmux":
+                    self.proc.terminate()
+                else:
+                    os.killpg(os.getpgid(self.proc.pid), signal.SIGHUP)
             except Exception:
                 self.proc.terminate()
         if self.master_fd is not None:
@@ -1024,6 +1168,7 @@ class TerminalSession:
     created_at: float = 0.0
     last_prompt_idle: bool = False
     last_prompt_candidate: str = ""
+    last_continuation_prompt: str = ""
     active_app: str = "shell"
     active_command: str = ""
     active_pid: Optional[int] = None
@@ -1044,14 +1189,23 @@ class TerminalSession:
         proc = self.terminal.proc
         running = bool(proc and proc.poll() is None)
         candidate = self.terminal.prompt_visible_candidate()
+        continuation_prompt = self.terminal.continuation_prompt_from_candidate(candidate)
         prompt_idle = bool(re.search(r"[$#]\s*$", candidate)) if candidate else False
         foreground = self.terminal.foreground_process()
         self.last_prompt_candidate = candidate[-300:]
         self.last_prompt_idle = bool(prompt_idle)
+        self.last_continuation_prompt = continuation_prompt
         if prompt_idle:
             shell_name = Path(str(self.terminal.shell or "shell")).name or "shell"
             self.active_app = shell_name
             self.active_command = str(self.terminal.shell or shell_name)
+            self.active_pid = proc.pid if proc else foreground.get("pid")
+            self.foreground_pgid = foreground.get("pgid")
+            self.active_is_shell = True
+        elif continuation_prompt:
+            shell_name = Path(str(self.terminal.shell or "shell")).name or "shell"
+            self.active_app = shell_name
+            self.active_command = f"{shell_name} continuation prompt: {continuation_prompt}"
             self.active_pid = proc.pid if proc else foreground.get("pid")
             self.foreground_pgid = foreground.get("pgid")
             self.active_is_shell = True
@@ -1063,6 +1217,8 @@ class TerminalSession:
             self.active_is_shell = bool(foreground.get("is_shell"))
         if not running or prompt_idle:
             self.busy = False
+        elif continuation_prompt:
+            self.busy = True
         elif self.active_app and not self.active_is_shell:
             self.busy = True
         return old_busy != bool(self.busy) or old_app != self.active_app or old_command != self.active_command
@@ -1084,6 +1240,8 @@ class TerminalSession:
             "state": "working" if self.busy else "idle",
             "prompt_idle": bool(self.last_prompt_idle),
             "prompt_candidate": self.last_prompt_candidate,
+            "shell_continuation_prompt": bool(self.last_continuation_prompt),
+            "continuation_prompt": self.last_continuation_prompt,
             "active_app": self.active_app,
             "active_command": self.active_command,
             "active_pid": self.active_pid,
@@ -1097,6 +1255,36 @@ class TerminalSession:
             "cols": self.terminal.cols,
             "created_at": self.created_at,
         }
+
+    def to_snapshot(self, current: bool = False, scrollback_chars: int = 50_000) -> Dict[str, Any]:
+        info = self.info(current=current)
+        info.update({
+            "tmux_name": self.terminal.tmux_name,
+            "terminal_backend": self.terminal.runtime_backend,
+            "shell": self.terminal.shell,
+            "scrollback": self.terminal.read(scrollback_chars),
+            "last_prompt_idle": self.last_prompt_idle,
+            "last_prompt_candidate": self.last_prompt_candidate,
+            "last_continuation_prompt": self.last_continuation_prompt,
+        })
+        return info
+
+    def load_snapshot_metadata(self, data: Dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            return
+        self.busy = bool(data.get("busy", data.get("working", self.busy)))
+        self.created_at = float(data.get("created_at") or self.created_at or time.time())
+        self.last_prompt_idle = bool(data.get("last_prompt_idle", data.get("prompt_idle", self.last_prompt_idle)))
+        self.last_prompt_candidate = str(data.get("last_prompt_candidate", data.get("prompt_candidate", self.last_prompt_candidate)) or "")
+        self.last_continuation_prompt = str(data.get("last_continuation_prompt", data.get("continuation_prompt", self.last_continuation_prompt)) or "")
+        self.active_app = str(data.get("active_app", self.active_app) or self.active_app)
+        self.active_command = str(data.get("active_command", self.active_command) or self.active_command)
+        self.active_pid = data.get("active_pid", self.active_pid)
+        self.foreground_pgid = data.get("foreground_pgid", self.foreground_pgid)
+        self.active_is_shell = bool(data.get("active_is_shell", self.active_is_shell))
+        scrollback = str(data.get("scrollback") or "")
+        if scrollback:
+            self.terminal.seed_buffer(scrollback)
 
 
 class SessionMemory:
@@ -1270,9 +1458,30 @@ class SessionMemory:
                 if item.get("id") == memory_id:
                     removed = self.items.pop(idx)
                     result = {"ok": True, "removed": removed, "count": len(self.items)}
-                    self._log("memory_forget", result)
-                    return result
+                self._log("memory_forget", result)
+                return result
         return {"ok": False, "error": f"memory not found: {memory_id}"}
+
+    def to_snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                "items": to_jsonable(self.items),
+                "next_id": self.next_id,
+                "max_items": self.max_items,
+            }
+
+    def load_snapshot(self, data: Dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            raise ValueError("memory snapshot must be an object")
+        items = data.get("items", [])
+        if not isinstance(items, list):
+            raise ValueError("memory.items must be a list")
+        with self.lock:
+            self.items = [dict(item) for item in items if isinstance(item, dict)]
+            self.max_items = max(1, int(data.get("max_items") or self.max_items))
+            self.next_id = max(1, int(data.get("next_id") or 1))
+            while len(self.items) > self.max_items:
+                self.items.pop(0)
 
     def context_block(self, query: str, max_items: int = 5) -> str:
         result = self.search(query, max_items=max_items)
@@ -1856,6 +2065,578 @@ class ToolArgParser:
         return max(minimum, min(out, maximum))
 
 
+class RootGoalManager:
+    """Store and compact the user's initial task into a persistent mission capsule."""
+
+    START_SOURCES = {"web_start", "startup_prompt", "web_step"}
+
+    def __init__(self, max_summary_chars: int = 1200) -> None:
+        self.max_summary_chars = max(300, int(max_summary_chars))
+        self.reset()
+
+    def reset(self) -> None:
+        previous_generation = int(getattr(self, "generation_id", 0) or 0)
+        self.original_user_task = ""
+        self.goal_summary = ""
+        self.created_at: Optional[float] = None
+        self.updated_at: Optional[float] = None
+        self.source = ""
+        self.status = "empty"
+        self.error = ""
+        self.generation_id = previous_generation + 1
+
+    def is_start_source(self, source: str) -> bool:
+        return str(source or "") in self.START_SOURCES
+
+    @staticmethod
+    def _compact_whitespace(text: str) -> str:
+        return re.sub(r"\s+", " ", str(text or "")).strip()
+
+    def fallback_summary(self, text: str) -> str:
+        compact = self._compact_whitespace(text)
+        if len(compact) <= self.max_summary_chars:
+            return compact
+        return compact[: self.max_summary_chars - 80].rstrip() + " ... [truncated initial task]"
+
+    def start(self, text: str, source: str) -> Dict[str, Any]:
+        self.generation_id += 1
+        now = time.time()
+        self.original_user_task = str(text or "").strip()
+        self.goal_summary = self.fallback_summary(self.original_user_task)
+        self.created_at = now
+        self.updated_at = now
+        self.source = str(source or "")
+        self.status = "generating"
+        self.error = ""
+        return self.payload(include_summary=False)
+
+    def mark_ready(self, summary: str, generation_id: int) -> bool:
+        if generation_id != self.generation_id:
+            return False
+        cleaned = self.clean_summary(summary, self.max_summary_chars)
+        if not cleaned:
+            return False
+        self.goal_summary = cleaned
+        self.status = "ready"
+        self.error = ""
+        self.updated_at = time.time()
+        return True
+
+    def mark_fallback(self, reason: str, generation_id: int) -> bool:
+        if generation_id != self.generation_id:
+            return False
+        if not self.goal_summary:
+            self.goal_summary = self.fallback_summary(self.original_user_task)
+        self.status = "fallback"
+        self.error = str(reason or "")
+        self.updated_at = time.time()
+        return True
+
+    def mark_error(self, error: str, generation_id: int) -> bool:
+        if generation_id != self.generation_id:
+            return False
+        self.status = "error"
+        self.error = str(error or "")
+        self.updated_at = time.time()
+        return True
+
+    @classmethod
+    def clean_summary(cls, text: str, max_chars: int = 1200) -> str:
+        value = str(text or "").strip()
+        value = re.sub(r"(?is)<think>.*?</think>", "", value).strip()
+        value = re.sub(r"(?is)```(?:text|markdown)?\s*(.*?)```", r"\1", value).strip()
+        value = cls._compact_whitespace(value)
+        if len(value) > max_chars:
+            value = value[: max(1, max_chars - 32)].rstrip() + " ... [truncated]"
+        return value
+
+    def system_block(self) -> str:
+        if not self.goal_summary:
+            return ""
+        return (
+            "[root_user_goal]\n"
+            "This is the persistent root task from the human. Stay aligned with it while choosing tools and actions.\n"
+            f"Status: {self.status}.\n"
+            f"Mission summary: {self.goal_summary}\n"
+            "[/root_user_goal]"
+        )
+
+    def payload(self, include_summary: bool = True) -> Dict[str, Any]:
+        payload = {
+            "status": self.status,
+            "source": self.source,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "original_user_task_chars": len(self.original_user_task),
+            "goal_summary_chars": len(self.goal_summary),
+            "generation_id": self.generation_id,
+        }
+        if self.error:
+            payload["error"] = self.error
+        if include_summary and self.goal_summary:
+            payload["goal_summary"] = self.goal_summary
+        return payload
+
+    def to_snapshot(self) -> Dict[str, Any]:
+        return {
+            "original_user_task": self.original_user_task,
+            "goal_summary": self.goal_summary,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "source": self.source,
+            "status": self.status,
+            "error": self.error,
+            "generation_id": self.generation_id,
+            "max_summary_chars": self.max_summary_chars,
+        }
+
+    def load_snapshot(self, data: Dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            raise ValueError("root_goal snapshot must be an object")
+        self.original_user_task = str(data.get("original_user_task") or "")
+        self.goal_summary = str(data.get("goal_summary") or "")
+        self.created_at = data.get("created_at") if data.get("created_at") is None else float(data.get("created_at") or 0)
+        self.updated_at = data.get("updated_at") if data.get("updated_at") is None else float(data.get("updated_at") or 0)
+        self.source = str(data.get("source") or "")
+        self.status = str(data.get("status") or ("ready" if self.goal_summary else "empty"))
+        self.error = str(data.get("error") or "")
+        self.generation_id = max(1, int(data.get("generation_id") or self.generation_id or 1))
+        self.max_summary_chars = max(300, int(data.get("max_summary_chars") or self.max_summary_chars))
+
+
+class ControlDirectiveManager:
+    """Short-lived high-priority course corrections from the human or supervisor."""
+
+    SOURCES = {"human", "supervisor"}
+
+    def __init__(self, default_ttl_steps: int = 5) -> None:
+        self.default_ttl_steps = max(1, int(default_ttl_steps or 5))
+        self.directives: List[Dict[str, Any]] = []
+        self.next_id = 1
+
+    def reset(self) -> None:
+        self.directives.clear()
+        self.next_id = 1
+
+    def _new_id(self) -> str:
+        directive_id = f"dir_{self.next_id:04d}"
+        self.next_id += 1
+        return directive_id
+
+    @staticmethod
+    def _clean_text(text: str, limit: int = 1200) -> str:
+        value = re.sub(r"\s+", " ", str(text or "")).strip()
+        return value[:limit].rstrip()
+
+    def active_directives(self, current_step: Optional[int] = None) -> List[Dict[str, Any]]:
+        if current_step is not None:
+            self.expire_old(int(current_step))
+        active = [d for d in self.directives if d.get("status") == "active"]
+        active.sort(key=lambda d: (0 if d.get("source") == "human" else 1, -float(d.get("created_at") or 0)))
+        return [dict(d) for d in active]
+
+    def active_by_source(self, source: str, current_step: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        source = str(source or "").strip().lower()
+        for directive in self.active_directives(current_step=current_step):
+            if directive.get("source") == source:
+                return directive
+        return None
+
+    def register(self, source: str, text: str, current_step: int, ttl_steps: Optional[int] = None, reason: str = "") -> Dict[str, Any]:
+        source = str(source or "").strip().lower()
+        if source not in self.SOURCES:
+            source = "supervisor"
+        cleaned = self._clean_text(text)
+        if not cleaned:
+            raise ValueError("control directive text is empty")
+        now = time.time()
+        for directive in self.directives:
+            if directive.get("source") == source and directive.get("status") == "active":
+                directive["status"] = "expired"
+                directive["updated_at"] = now
+                directive["reason"] = f"replaced_by_new_{source}_directive"
+        item = {
+            "id": self._new_id(),
+            "source": source,
+            "text": cleaned,
+            "status": "active",
+            "created_at": now,
+            "updated_at": now,
+            "created_step": int(current_step or 0),
+            "ttl_steps": max(1, int(ttl_steps or self.default_ttl_steps)),
+            "reason": str(reason or ""),
+        }
+        self.directives.append(item)
+        self.directives = self.directives[-50:]
+        return dict(item)
+
+    def mark_consumed(self, directive_id: str, current_step: int, reason: str = "") -> Optional[Dict[str, Any]]:
+        directive_id = str(directive_id or "").strip()
+        now = time.time()
+        for directive in self.directives:
+            if directive.get("id") == directive_id and directive.get("status") == "active":
+                directive["status"] = "consumed"
+                directive["updated_at"] = now
+                directive["consumed_step"] = int(current_step or 0)
+                directive["reason"] = str(reason or "consumed")
+                return dict(directive)
+        return None
+
+    def expire_old(self, current_step: int) -> List[Dict[str, Any]]:
+        expired: List[Dict[str, Any]] = []
+        now = time.time()
+        for directive in self.directives:
+            if directive.get("status") != "active":
+                continue
+            created_step = int(directive.get("created_step") or 0)
+            ttl_steps = max(1, int(directive.get("ttl_steps") or self.default_ttl_steps))
+            if int(current_step or 0) - created_step >= ttl_steps:
+                directive["status"] = "expired"
+                directive["updated_at"] = now
+                directive["reason"] = "ttl_expired"
+                expired.append(dict(directive))
+        return expired
+
+    def prompt_block(self, current_step: int) -> str:
+        active = self.active_directives(current_step=current_step)
+        if not active:
+            return ""
+        lines = [
+            "[control_directive]",
+            "Priority: human > supervisor > current plan.",
+            "Apply directives as course corrections, not as standalone repeated tasks.",
+        ]
+        for directive in active[:2]:
+            age = max(0, int(current_step or 0) - int(directive.get("created_step") or 0))
+            lines.append(
+                f"- id={directive.get('id')} source={directive.get('source')} age_steps={age} "
+                f"ttl_steps={directive.get('ttl_steps')}: {directive.get('text')}"
+            )
+        lines.append("[/control_directive]")
+        return "\n".join(lines)
+
+    def status(self, current_step: Optional[int] = None) -> Dict[str, Any]:
+        active = [d for d in self.directives if d.get("status") == "active"]
+        active.sort(key=lambda d: (0 if d.get("source") == "human" else 1, -float(d.get("created_at") or 0)))
+        primary = active[0] if active else None
+        age = None
+        if primary and current_step is not None:
+            age = max(0, int(current_step or 0) - int(primary.get("created_step") or 0))
+        return {
+            "active_count": len(active),
+            "active_source": primary.get("source") if primary else None,
+            "active_id": primary.get("id") if primary else None,
+            "active_age_steps": age,
+        }
+
+    def to_snapshot(self) -> Dict[str, Any]:
+        return {
+            "items": to_jsonable(self.directives),
+            "next_id": int(self.next_id),
+            "default_ttl_steps": int(self.default_ttl_steps),
+        }
+
+    def load_snapshot(self, data: Dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            self.reset()
+            return
+        items = data.get("items") or []
+        self.directives = [dict(item) for item in items if isinstance(item, dict)]
+        self.next_id = max(1, int(data.get("next_id") or 1))
+        self.default_ttl_steps = max(1, int(data.get("default_ttl_steps") or self.default_ttl_steps or 5))
+
+
+class SupervisorManager:
+    """Passive LLM reviewer that emits short control directives, never tools."""
+
+    VALID_DECISIONS = {"no_action", "add_directive", "replace_directive", "mark_consumed", "keep_directive"}
+
+    def __init__(self, enabled: bool = True, interval_steps: int = 5, timeout_seconds: float = 8.0) -> None:
+        self.enabled = bool(enabled)
+        self.interval_steps = max(1, int(interval_steps or 5))
+        self.timeout_seconds = max(3.0, float(timeout_seconds or 8.0))
+        self.last_review_step = 0
+        self.last_decision: Dict[str, Any] = {}
+        self.last_failure_at: Optional[float] = None
+
+    def should_review_periodic(self, step: int) -> bool:
+        if not self.enabled or step <= 1:
+            return False
+        completed_steps = int(step) - 1
+        return completed_steps > 0 and completed_steps % self.interval_steps == 0 and self.last_review_step < completed_steps
+
+    @staticmethod
+    def _extract_json_object(text: str) -> Dict[str, Any]:
+        value = str(text or "").strip()
+        value = re.sub(r"(?is)<think>.*?</think>", "", value).strip()
+        fence = re.search(r"```(?:json)?\s*(.*?)```", value, flags=re.DOTALL | re.IGNORECASE)
+        if fence:
+            value = fence.group(1).strip()
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            pass
+        obj = ToolArgParser._extract_first_object(value)
+        if obj:
+            parsed = json.loads(obj)
+            return parsed if isinstance(parsed, dict) else {}
+        return {}
+
+    def _normalize_decision(self, raw: Dict[str, Any]) -> Dict[str, Any]:
+        decision = str(raw.get("decision") or "no_action").strip().lower()
+        if decision not in self.VALID_DECISIONS:
+            decision = "no_action"
+        directive = ControlDirectiveManager._clean_text(str(raw.get("directive") or ""), limit=700)
+        reason = ControlDirectiveManager._clean_text(str(raw.get("reason") or ""), limit=500)
+        return {
+            "decision": decision,
+            "source_directive_id": str(raw.get("source_directive_id") or "").strip(),
+            "directive": directive,
+            "reason": reason,
+        }
+
+    def _review_messages(self, agent: Any, step: int, trigger: str) -> List[Dict[str, Any]]:
+        history: List[Any] = []
+        for item in list(agent.hub.llm_history)[-12:]:
+            trimmed, _ = agent._trim_large_strings(to_jsonable(item), 1000)
+            history.append(trimmed)
+        sessions: List[Any] = []
+        for sid, session in agent.sessions.items():
+            info = session.info(current=(sid == agent.current_session_id))
+            trimmed, _ = agent._trim_large_strings(to_jsonable(info), 1000)
+            sessions.append(trimmed)
+        failures = [
+            {"signature": key[:700], "count": value}
+            for key, value in sorted(agent.tool_failure_counts.items(), key=lambda kv: int(kv[1]), reverse=True)[:10]
+        ]
+        state = {
+            "step": step,
+            "trigger": trigger,
+            "root_goal": agent.root_goal.payload(include_summary=True),
+            "active_control_directives": agent.control_directives.active_directives(current_step=step),
+            "recent_events": history,
+            "terminal_sessions": sessions,
+            "tool_failures": failures,
+            "pending_terminal_verifications": to_jsonable(agent.pending_terminal_verifications),
+        }
+        return [
+            {
+                "role": "system",
+                "content": (
+                    "You are a passive supervisor for an autonomous terminal agent. You cannot use tools, cannot run terminal commands, "
+                    "and must not invent facts. Decide whether the agent is progressing toward the root goal, whether a human directive "
+                    "has been satisfied, or whether a short pivot instruction is needed. Return ONLY one JSON object with keys: "
+                    "decision, source_directive_id, directive, reason. Valid decision values: no_action, add_directive, "
+                    "replace_directive, mark_consumed, keep_directive. Keep directive under 500 characters."
+                ),
+            },
+            {
+                "role": "user",
+                "content": "[supervisor_state]\n" + json.dumps(state, ensure_ascii=False, default=str) + "\n[/supervisor_state]",
+            },
+        ]
+
+    async def _call_model(self, agent: Any, messages: List[Dict[str, Any]]) -> str:
+        if agent.api_provider == "ollama" and not agent._ollama_base_url_is_openai_compat():
+            payload = {
+                "model": agent.cfg.model,
+                "messages": agent._ollama_request_messages(messages),
+                "stream": False,
+                "think": False,
+                "options": {"temperature": 0},
+            }
+            headers = {"Content-Type": "application/json"}
+            if agent.cfg.api_key:
+                headers["Authorization"] = f"Bearer {agent.cfg.api_key}"
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                response = await client.post(agent._ollama_chat_url(), headers=headers, json=payload)
+                if response.status_code == 404:
+                    compat_client = AsyncOpenAI(base_url=agent._ollama_openai_base_url(), api_key=agent.cfg.api_key or "ollama")
+                    compat_response = await asyncio.wait_for(
+                        compat_client.chat.completions.create(
+                            model=agent.cfg.model,
+                            messages=agent._openai_compatible_request_messages(messages),
+                            temperature=0,
+                            stream=False,
+                        ),
+                        timeout=self.timeout_seconds,
+                    )
+                    return agent._chat_completion_content(compat_response)
+                response.raise_for_status()
+                data = response.json()
+                message = data.get("message") or {}
+                return str(message.get("content") or data.get("response") or "")
+        if agent.api_provider == "ollama":
+            client = AsyncOpenAI(base_url=agent._ollama_openai_base_url(), api_key=agent.cfg.api_key or "ollama")
+        else:
+            if agent.client is None:
+                raise RuntimeError("OpenAI-compatible client is not initialized")
+            client = agent.client
+        response = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=agent.cfg.model,
+                messages=agent._openai_compatible_request_messages(messages),
+                temperature=0,
+                stream=False,
+            ),
+            timeout=self.timeout_seconds,
+        )
+        return agent._chat_completion_content(response)
+
+    async def review(self, agent: Any, step: int, trigger: str) -> Dict[str, Any]:
+        if not self.enabled:
+            return {"decision": "no_action", "reason": "supervisor_disabled"}
+        self.last_review_step = max(self.last_review_step, int(step or 0))
+        await agent.emit_llm("supervisor_review_started", {"step": step, "trigger": trigger})
+        messages = self._review_messages(agent, step, trigger)
+        raw_text = await self._call_model(agent, messages)
+        raw_json = self._extract_json_object(raw_text)
+        decision = self._normalize_decision(raw_json)
+        decision["step"] = step
+        decision["trigger"] = trigger
+        decision["raw_response_preview"] = raw_text[:1000]
+        self.last_decision = dict(decision)
+        await agent.emit_llm("supervisor_review_done", decision)
+        return decision
+
+    def to_snapshot(self) -> Dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "interval_steps": int(self.interval_steps),
+            "timeout_seconds": float(self.timeout_seconds),
+            "last_review_step": int(self.last_review_step),
+            "last_decision": to_jsonable(self.last_decision),
+            "last_failure_at": self.last_failure_at,
+        }
+
+    def load_snapshot(self, data: Dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            return
+        self.last_review_step = int(data.get("last_review_step") or 0)
+        self.last_decision = dict(data.get("last_decision") or {})
+        self.last_failure_at = data.get("last_failure_at")
+
+
+class SessionSnapshotManager:
+    SCHEMA_VERSION = 1
+
+    @classmethod
+    def export_snapshot(cls, agent: Any) -> Dict[str, Any]:
+        return {
+            "schema_version": cls.SCHEMA_VERSION,
+            "created_at": time.time(),
+            "app_name": APP_NAME,
+            "app_version": "1.2",
+            "runtime": {
+                "terminal_backend": getattr(agent, "terminal_backend", "pty"),
+                "terminal_run_id": getattr(agent, "terminal_run_id", ""),
+                "host": getattr(agent.cfg, "host", ""),
+                "cwd": os.getcwd(),
+                "model": agent.cfg.model,
+                "api_provider": agent.cfg.api_provider,
+                "base_url": agent.cfg.base_url,
+            },
+            "agent": {
+                "messages": to_jsonable(agent.messages),
+                "finished": bool(agent.finished),
+                "paused": bool(agent.paused),
+                "generation": int(agent.generation),
+                "root_goal": agent.root_goal.to_snapshot(),
+                "tasks": to_jsonable(agent.tasks),
+                "active_task_id": agent.active_task_id,
+                "pending_terminal_verifications": to_jsonable(agent.pending_terminal_verifications),
+                "tool_call_names": to_jsonable(agent.tool_call_names),
+                "tool_call_recovery_meta": to_jsonable(agent.tool_call_recovery_meta),
+                "tool_failure_counts": to_jsonable(agent.tool_failure_counts),
+                "native_tooling_disabled": bool(agent.native_tooling_disabled),
+                "native_tooling_disabled_reason": agent.native_tooling_disabled_reason,
+                "control_directives": agent.control_directives.to_snapshot(),
+                "supervisor": agent.supervisor.to_snapshot(),
+            },
+            "memory": agent.memory.to_snapshot() if agent.memory else None,
+            "terminals": {
+                "current_session_id": agent.current_session_id,
+                "next_session_index": agent.next_session_index,
+                "sessions": [
+                    session.to_snapshot(current=(sid == agent.current_session_id))
+                    for sid, session in agent.sessions.items()
+                ],
+            },
+            "ui": {
+                "llm_history": list(agent.hub.llm_history),
+            },
+        }
+
+    @classmethod
+    def validate_snapshot(cls, snapshot: Any) -> Dict[str, Any]:
+        if not isinstance(snapshot, dict):
+            raise ValueError("snapshot must be a JSON object")
+        version = int(snapshot.get("schema_version") or 0)
+        if version != cls.SCHEMA_VERSION:
+            raise ValueError(f"unsupported snapshot schema_version: {version}")
+        agent_data = snapshot.get("agent")
+        if not isinstance(agent_data, dict):
+            raise ValueError("snapshot.agent must be an object")
+        if not isinstance(agent_data.get("messages"), list):
+            raise ValueError("snapshot.agent.messages must be a list")
+        terminals = snapshot.get("terminals")
+        if not isinstance(terminals, dict) or not isinstance(terminals.get("sessions"), list):
+            raise ValueError("snapshot.terminals.sessions must be a list")
+        return snapshot
+
+    @classmethod
+    async def import_snapshot(cls, agent: Any, snapshot: Any) -> Dict[str, Any]:
+        snapshot = cls.validate_snapshot(snapshot)
+        agent_data = snapshot["agent"]
+        terminals = snapshot.get("terminals") or {}
+        runtime = snapshot.get("runtime") or {}
+
+        agent.generation += 1
+        agent.finished = bool(agent_data.get("finished", False))
+        agent.paused = bool(agent_data.get("paused", True))
+        agent.pause_requested = agent.paused
+        agent.messages = [dict(msg) for msg in agent_data.get("messages", []) if isinstance(msg, dict)] or [{"role": "system", "content": SYSTEM_PROMPT}]
+        agent.tasks = dict(agent_data.get("tasks") or {})
+        agent.active_task_id = agent_data.get("active_task_id")
+        agent.pending_terminal_verifications = dict(agent_data.get("pending_terminal_verifications") or {})
+        agent.tool_call_names = dict(agent_data.get("tool_call_names") or {})
+        agent.tool_call_recovery_meta = dict(agent_data.get("tool_call_recovery_meta") or {})
+        agent.tool_failure_counts = dict(agent_data.get("tool_failure_counts") or {})
+        agent.native_tooling_disabled = bool(agent_data.get("native_tooling_disabled", False))
+        agent.native_tooling_disabled_reason = str(agent_data.get("native_tooling_disabled_reason") or "")
+        agent.root_goal.load_snapshot(agent_data.get("root_goal") or {})
+        agent.control_directives.load_snapshot(agent_data.get("control_directives") or {})
+        agent.supervisor.load_snapshot(agent_data.get("supervisor") or {})
+        agent.supervisor_pending_reasons = []
+
+        if agent.memory and snapshot.get("memory"):
+            agent.memory.load_snapshot(snapshot.get("memory") or {})
+
+        await agent._replace_terminal_sessions_from_snapshot(terminals, runtime)
+
+        ui = snapshot.get("ui") or {}
+        history = ui.get("llm_history") or []
+        if isinstance(history, list):
+            agent.hub.llm_history.clear()
+            for item in history[-agent.hub.llm_history.maxlen:]:
+                if isinstance(item, dict):
+                    agent.hub.llm_history.append(to_jsonable(item))
+            await agent.hub.broadcast({"type": "llm_history", "events": list(agent.hub.llm_history)})
+
+        await agent._broadcast_sessions()
+        await agent.hub.broadcast(agent._status_payload())
+        return {
+            "ok": True,
+            "schema_version": cls.SCHEMA_VERSION,
+            "messages": len(agent.messages),
+            "memory_items": len(agent.memory.items) if agent.memory else 0,
+            "terminal_sessions": len(agent.sessions),
+            "paused": agent.paused,
+            "terminal_backend": agent.terminal_backend,
+        }
+
+
 @dataclass
 class AgentConfig:
     api_provider: str
@@ -1877,6 +2658,12 @@ class AgentConfig:
     compact_tool_result_chars: int
     reasoning_effort: str
     flm_tools_mode: str
+    terminal_backend: str
+    terminal_run_id: str
+    supervisor_enabled: bool
+    supervisor_interval_steps: int
+    supervisor_timeout_seconds: float
+    control_directive_ttl_steps: int
 
 
 class TerminalAgent:
@@ -1893,21 +2680,192 @@ class TerminalAgent:
         self.session_locks: Dict[str, asyncio.Lock] = {"session_1": asyncio.Lock()}
         self.current_session_id = "session_1"
         self.next_session_index = 2
+        self.terminal_backend = str(cfg.terminal_backend or terminal.runtime_backend or "pty")
+        self.terminal_run_id = str(cfg.terminal_run_id or f"talk_{uuid.uuid4().hex[:10]}")
         self.api_provider = (cfg.api_provider or "openai").strip().lower()
         self.client: Optional[AsyncOpenAI] = None
         if self.api_provider != "ollama":
             self.client = AsyncOpenAI(base_url=cfg.base_url, api_key=cfg.api_key or "EMPTY")
         self.tool_call_names: Dict[str, str] = {}
         self.tool_call_recovery_meta: Dict[str, Dict[str, Any]] = {}
+        self.tool_failure_counts: Dict[str, int] = {}
+        self.root_goal = RootGoalManager()
+        self.control_directives = ControlDirectiveManager(default_ttl_steps=cfg.control_directive_ttl_steps)
+        self.supervisor = SupervisorManager(
+            enabled=bool(cfg.supervisor_enabled),
+            interval_steps=max(1, int(cfg.supervisor_interval_steps or 5)),
+            timeout_seconds=max(3.0, float(cfg.supervisor_timeout_seconds or 8.0)),
+        )
+        self.supervisor_pending_reasons: List[str] = []
+        self.supervisor_task: Optional[asyncio.Task[Any]] = None
+        self.supervisor_active_trigger = ""
+        self.native_tooling_disabled = False
+        self.native_tooling_disabled_reason = ""
         self.messages: List[Dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         self.lock = asyncio.Lock()
         self.running = False
         self.finished = False
+        self.paused = False
+        self.pause_requested = False
         self.generation = 0
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self.active_task_id: Optional[str] = None
         self.pending_terminal_verifications: Dict[str, Dict[str, Any]] = {}
+        self.current_llm_stream_id: Optional[str] = None
+        self.current_llm_stream_step: Optional[int] = None
+        self.current_llm_stream_task: Optional[asyncio.Task[Any]] = None
+        self.current_agent_step: int = 0
+        self.skip_generation_requested = False
+        self.skip_generation_source: Optional[str] = None
+        self.skip_generation_requested_at: Optional[float] = None
 
+
+    def _status_payload(self) -> Dict[str, Any]:
+        directive_status = self.control_directives.status(self._current_control_step())
+        return {
+            "type": "status",
+            "agent_running": bool(self.running),
+            "agent_paused": bool(self.paused),
+            "pause_requested": bool(self.pause_requested),
+            "active_llm_stream_id": self.current_llm_stream_id,
+            "active_llm_stream_step": self.current_llm_stream_step,
+            "skip_generation_requested": bool(self.skip_generation_requested),
+            "snapshot_available": True,
+            "terminal_backend": self.terminal_backend,
+            "active_control_directive_source": directive_status.get("active_source"),
+            "active_control_directive_age_steps": directive_status.get("active_age_steps"),
+            "supervisor_enabled": bool(self.supervisor.enabled),
+            "supervisor_running": bool(self.supervisor_task and not self.supervisor_task.done()),
+        }
+
+    def _skip_requested_for_stream(self, stream_id: str) -> bool:
+        return bool(self.skip_generation_requested and self.current_llm_stream_id == stream_id)
+
+    @staticmethod
+    def _uncancel_current_task() -> None:
+        task = asyncio.current_task()
+        uncancel = getattr(task, "uncancel", None) if task else None
+        if not callable(uncancel):
+            return
+        try:
+            while task and task.cancelling():
+                uncancel()
+        except Exception:
+            pass
+
+    async def request_skip_generation(self, source: str = "web") -> Dict[str, Any]:
+        stream_id = self.current_llm_stream_id
+        task = self.current_llm_stream_task
+        if not stream_id or task is None or task.done():
+            payload = {
+                "ok": False,
+                "source": source,
+                "reason": "no_active_llm_stream",
+                "agent_running": bool(self.running),
+            }
+            await self.emit_llm("generation_skip_ignored", payload)
+            await self.hub.broadcast(self._status_payload())
+            return payload
+        if self.skip_generation_requested:
+            payload = {
+                "ok": True,
+                "source": source,
+                "stream_id": stream_id,
+                "step": self.current_llm_stream_step,
+                "reason": "skip_already_requested",
+            }
+            await self.emit_llm("generation_skip_ignored", payload)
+            await self.hub.broadcast(self._status_payload())
+            return payload
+        self.skip_generation_requested = True
+        self.skip_generation_source = source
+        self.skip_generation_requested_at = time.time()
+        if task is not asyncio.current_task():
+            task.cancel("skip_generation_requested")
+        payload = {
+            "ok": True,
+            "source": source,
+            "stream_id": stream_id,
+            "step": self.current_llm_stream_step,
+            "action": "The active LLM stream will be skipped; the agent run will continue on the next step.",
+        }
+        await self.emit_llm("generation_skip_requested", payload)
+        await self.hub.broadcast(self._status_payload())
+        return payload
+
+    async def request_pause(self, source: str = "web") -> Dict[str, Any]:
+        self.pause_requested = True
+        payload = {
+            "ok": True,
+            "source": source,
+            "running": bool(self.running),
+            "active_llm_stream_id": self.current_llm_stream_id,
+            "action": "The agent will pause immediately for LLM streams and before the next LLM step after tools finish.",
+        }
+        await self.emit_llm("agent_pause_requested", payload)
+        if self.current_llm_stream_id and self.current_llm_stream_task and not self.current_llm_stream_task.done():
+            self.skip_generation_requested = True
+            self.skip_generation_source = "pause"
+            self.skip_generation_requested_at = time.time()
+            if self.current_llm_stream_task is not asyncio.current_task():
+                self.current_llm_stream_task.cancel("pause_requested")
+        if not self.running:
+            self.paused = True
+            await self.emit_llm("agent_paused", {"source": source, "reason": "pause_requested_while_idle"})
+        await self.hub.broadcast(self._status_payload())
+        return payload
+
+    async def resume_agent(self, source: str = "web") -> Dict[str, Any]:
+        self.pause_requested = False
+        self.paused = False
+        payload = {"ok": True, "source": source, "action": "Agent run resumed from saved in-memory state."}
+        await self.emit_llm("agent_resumed", payload)
+        await self.hub.broadcast(self._status_payload())
+        if not self.lock.locked():
+            asyncio.create_task(self.run_loop(source="resume"))
+        return payload
+
+    async def save_session_snapshot(self, source: str = "web") -> Dict[str, Any]:
+        await self.emit_llm("session_snapshot_save_started", {"source": source, "running": bool(self.running)})
+        if self.running:
+            await self.request_pause(source="snapshot_save")
+            for _ in range(300):
+                if not self.running:
+                    break
+                await asyncio.sleep(0.1)
+        snapshot = SessionSnapshotManager.export_snapshot(self)
+        payload = {
+            "ok": True,
+            "source": source,
+            "snapshot": snapshot,
+            "suggested_filename": f"talk-session-{time.strftime('%Y%m%d-%H%M%S')}.talk-session.json",
+            "warning": "Snapshot RAW may contain terminal output, pentest results, tokens, paths, and private data.",
+        }
+        await self.emit_llm("session_snapshot_save_ready", {
+            "source": source,
+            "messages": len(self.messages),
+            "terminal_sessions": len(self.sessions),
+            "memory_items": len(self.memory.items) if self.memory else 0,
+            "suggested_filename": payload["suggested_filename"],
+        })
+        await self.hub.broadcast(self._status_payload())
+        return payload
+
+    async def load_session_snapshot(self, snapshot: Any, source: str = "web") -> Dict[str, Any]:
+        await self.emit_llm("session_snapshot_load_started", {"source": source})
+        if self.running:
+            result = {"ok": False, "error": "Cannot load snapshot while agent is still running. Pause first and wait until status is paused.", "source": source}
+            await self.emit_llm("session_snapshot_load_failed", result)
+            return result
+        try:
+            result = await SessionSnapshotManager.import_snapshot(self, snapshot)
+            result["source"] = source
+            await self.emit_llm("session_snapshot_loaded", result)
+            return result
+        except Exception as exc:
+            result = {"ok": False, "source": source, "error": repr(exc)}
+            await self.emit_llm("session_snapshot_load_failed", result)
+            return result
 
     def get_session(self, session_id: Optional[str] = None) -> Optional[TerminalSession]:
         """Return a managed terminal session by id or the current session."""
@@ -1955,6 +2913,8 @@ class TerminalAgent:
             cwd=base_cwd,
             rows=base_session.terminal.rows,
             cols=base_session.terminal.cols,
+            runtime_backend=self.terminal_backend,
+            tmux_name=self._tmux_name_for_session(session_id) if self.terminal_backend == "tmux" else None,
         )
         terminal.session_id = session_id
         terminal.start(self.hub)
@@ -1964,6 +2924,75 @@ class TerminalAgent:
         if switch_current:
             self._set_current_session(session_id)
         return session
+
+    def _tmux_name_for_session(self, session_id: str) -> str:
+        return f"{self.terminal_run_id}_{re.sub(r'[^A-Za-z0-9_]+', '_', session_id)}"
+
+    async def _replace_terminal_sessions_from_snapshot(self, terminals: Dict[str, Any], runtime: Dict[str, Any]) -> None:
+        existing = list(self.sessions.values())
+        snapshot_sessions = terminals.get("sessions") if isinstance(terminals, dict) else []
+        if not isinstance(snapshot_sessions, list) or not snapshot_sessions:
+            raise ValueError("snapshot contains no terminal sessions")
+        for session in existing:
+            try:
+                session.terminal.stop()
+            except Exception:
+                pass
+        self.sessions = {}
+        self.session_locks = {}
+        backend = str(runtime.get("terminal_backend") or self.terminal_backend or "pty")
+        if backend == "tmux" and not PtyTerminal.tmux_available():
+            backend = "pty"
+            await self.emit_llm("terminal_runtime_missing", {
+                "reason": "tmux_not_available",
+                "action": "Falling back to fresh PTY terminals; live tmux runtime cannot be reattached.",
+            })
+        self.terminal_backend = backend
+        self.terminal_run_id = str(runtime.get("terminal_run_id") or self.terminal_run_id or f"talk_{uuid.uuid4().hex[:10]}")
+        max_index = 1
+        for item in snapshot_sessions:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("session_id") or f"session_{len(self.sessions) + 1}")
+            match = re.search(r"(\d+)$", sid)
+            if match:
+                max_index = max(max_index, int(match.group(1)))
+            shell = str(item.get("shell") or self.cfg.__dict__.get("shell") or os.getenv("SHELL", "/bin/bash"))
+            cwd = str(item.get("cwd") or os.getcwd())
+            rows = int(item.get("rows") or 28)
+            cols = int(item.get("cols") or 100)
+            tmux_name = str(item.get("tmux_name") or self._tmux_name_for_session(sid)) if backend == "tmux" else None
+            runtime_missing = False
+            if backend == "tmux" and tmux_name and not PtyTerminal.tmux_has_session(tmux_name):
+                created = PtyTerminal.ensure_tmux_session(tmux_name, shell, cwd)
+                runtime_missing = True
+                await self.emit_llm("terminal_runtime_missing", {
+                    "session_id": sid,
+                    "tmux_name": tmux_name,
+                    "created_fallback_session": bool(created),
+                    "action": "Original tmux runtime was missing; attached to a fresh replacement shell.",
+                })
+            terminal = PtyTerminal(
+                shell=shell,
+                cwd=cwd,
+                rows=rows,
+                cols=cols,
+                runtime_backend=backend,
+                tmux_name=tmux_name,
+            )
+            terminal.session_id = sid
+            terminal.start(self.hub)
+            session = TerminalSession(id=sid, terminal=terminal, busy=False, created_at=float(item.get("created_at") or time.time()))
+            session.load_snapshot_metadata(item)
+            self.sessions[sid] = session
+            self.session_locks[sid] = asyncio.Lock()
+            if backend == "tmux" and not runtime_missing:
+                await self.emit_llm("terminal_runtime_reattached", {"session_id": sid, "tmux_name": tmux_name})
+        self.next_session_index = max(int(terminals.get("next_session_index") or (max_index + 1)), max_index + 1)
+        current = str(terminals.get("current_session_id") or "")
+        if current not in self.sessions:
+            current = next(iter(self.sessions.keys()))
+        self._set_current_session(current)
 
     def _best_idle_session(self) -> Optional[TerminalSession]:
         """Return an idle session, preferring the current one if it's idle."""
@@ -2004,6 +3033,125 @@ class TerminalAgent:
             "active_command": session.active_command,
             "retryable": True,
             "recovery_hint": "Call terminal_list_sessions. Use this session_id only to interact with its active app, or choose/create an idle session for unrelated shell commands.",
+        }
+
+    @staticmethod
+    def _shell_quote_recovery_hint() -> str:
+        return "Cancel any shell continuation in the affected session with terminal_send_keys {\"session_id\":\"<session_id>\",\"keys\":[\"CTRL_C\"]}, verify with terminal_read, then retry using a quoted heredoc such as cat <<'EOF' ... EOF or a simple printf command. Do not repeat echo -e with complex quoted text."
+
+    @staticmethod
+    def _strip_heredoc_bodies_for_safety(text: str) -> Tuple[str, List[str]]:
+        heredoc_re = re.compile(
+            r"(?<!<)(?P<op><<-?)\s*(?:'(?P<sq>[^'\r\n]+)'|\"(?P<dq>[^\"\r\n]+)\"|(?P<bare>[A-Za-z0-9_./:-]+))"
+        )
+        kept: List[str] = []
+        pending: List[Tuple[str, bool]] = []
+        for line in str(text or "").splitlines(keepends=True):
+            if pending:
+                delimiter, strip_tabs = pending[0]
+                comparable = line.rstrip("\r\n")
+                if strip_tabs:
+                    comparable = comparable.lstrip("\t")
+                if comparable == delimiter:
+                    pending.pop(0)
+                continue
+            kept.append(line)
+            for match in heredoc_re.finditer(line):
+                delimiter = match.group("sq") or match.group("dq") or match.group("bare") or ""
+                if delimiter:
+                    pending.append((delimiter, str(match.group("op") or "").endswith("-")))
+        return "".join(kept), [delimiter for delimiter, _strip_tabs in pending]
+
+    def _analyze_shell_text_safety(self, text: str) -> Dict[str, Any]:
+        raw = str(text or "")
+        if not raw.strip():
+            return {"ok": False, "reason": "empty shell command", "quote_state": "empty"}
+        scan_text, missing_heredocs = self._strip_heredoc_bodies_for_safety(raw)
+        if missing_heredocs:
+            return {
+                "ok": False,
+                "reason": f"missing heredoc delimiter: {missing_heredocs[0]}",
+                "quote_state": "heredoc",
+                "missing_delimiters": missing_heredocs,
+            }
+        single_quote = False
+        double_quote = False
+        backtick = False
+        escaped = False
+        for ch in scan_text:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and not single_quote:
+                escaped = True
+                continue
+            if ch == "'" and not double_quote and not backtick:
+                single_quote = not single_quote
+                continue
+            if ch == '"' and not single_quote and not backtick:
+                double_quote = not double_quote
+                continue
+            if ch == "`" and not single_quote:
+                backtick = not backtick
+                continue
+        if escaped:
+            return {"ok": False, "reason": "command ends with an escaping backslash", "quote_state": "backslash"}
+        if single_quote:
+            return {"ok": False, "reason": "unclosed single quote", "quote_state": "single_quote"}
+        if double_quote:
+            return {"ok": False, "reason": "unclosed double quote", "quote_state": "double_quote"}
+        if backtick:
+            return {"ok": False, "reason": "unclosed backtick command substitution", "quote_state": "backtick"}
+        return {"ok": True, "quote_state": "balanced"}
+
+    def _shell_command_incomplete_result(
+        self,
+        session: TerminalSession,
+        meta: Optional[Dict[str, Any]],
+        analysis: Dict[str, Any],
+        text: str,
+    ) -> Dict[str, Any]:
+        preview = str(text or "").strip().replace("\n", "\\n")[:240]
+        return {
+            "ok": False,
+            **(meta or {}),
+            "error": f"Komenda shell wygląda na niepełną: {analysis.get('reason') or 'unbalanced shell syntax'}. Nie wysłano jej do terminala.",
+            "error_code": "shell_command_incomplete",
+            "retryable": True,
+            "quote_state": analysis.get("quote_state"),
+            "analysis": analysis,
+            "text_preview": preview,
+            "busy": bool(session.busy),
+            "working": bool(session.busy),
+            "state": "working" if session.busy else "idle",
+            "prompt_idle": bool(session.last_prompt_idle),
+            "active_app": session.active_app,
+            "active_command": session.active_command,
+            "recovery_hint": self._shell_quote_recovery_hint(),
+        }
+
+    def _shell_continuation_result(
+        self,
+        session: TerminalSession,
+        meta: Optional[Dict[str, Any]] = None,
+        continuation_prompt: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        prompt = continuation_prompt or session.last_continuation_prompt or session.terminal.shell_continuation_prompt() or "continuation>"
+        return {
+            "ok": False,
+            **(meta or {}),
+            "error": f"Sesja {session.id} oczekuje na domknięcie składni shella ({prompt}).",
+            "error_code": "shell_continuation_prompt",
+            "retryable": True,
+            "busy": True,
+            "working": True,
+            "state": "working",
+            "prompt_idle": False,
+            "shell_continuation_prompt": True,
+            "continuation_prompt": prompt,
+            "active_app": session.active_app,
+            "active_command": session.active_command,
+            "recovery_hint": self._shell_quote_recovery_hint(),
         }
 
     async def _acquire_available_session(
@@ -2066,10 +3214,82 @@ class TerminalAgent:
             except Exception:
                 logging.exception("Could not save terminal verification memory for %s", sid)
 
+    def _control_key_only(self, detail: Any) -> bool:
+        keys = [part.strip().upper() for part in re.split(r"[,;\s]+", str(detail or "")) if part.strip()]
+        return bool(keys) and all(key in {"CTRL_C", "CTRL_D", "ESC"} for key in keys)
+
+    async def _auto_resolve_terminal_verifications(self, reason: str = "auto") -> List[Dict[str, Any]]:
+        """Clear verification blockers that are no longer useful.
+
+        `terminal_read` remains the preferred explicit verification path. This
+        cleanup prevents long runs from being blocked forever by old control-key
+        interruptions or stale actions whose terminal has visibly returned to a
+        prompt in every later auto snapshot.
+        """
+        resolved: List[Dict[str, Any]] = []
+        now = time.time()
+        for sid, item in list(self.pending_terminal_verifications.items()):
+            session = self.sessions.get(sid)
+            if not session:
+                resolved.append({**item, "resolved_by": "session_missing"})
+                self.pending_terminal_verifications.pop(sid, None)
+                continue
+            try:
+                session.refresh_status()
+            except Exception:
+                continue
+            if session.last_continuation_prompt:
+                continue
+            age = now - float(item.get("created_at", now))
+            action = str(item.get("action") or "")
+            detail = str(item.get("detail") or "")
+            should_resolve = False
+            resolver = ""
+            if action == "terminal_send_keys" and self._control_key_only(detail) and session.last_prompt_idle:
+                should_resolve = True
+                resolver = "control_key_returned_to_prompt"
+            elif age >= 60.0 and session.last_prompt_idle:
+                should_resolve = True
+                resolver = "stale_idle_prompt_after_60s"
+            if should_resolve:
+                self._mark_terminal_verified(sid, f"{reason}:{resolver}")
+                resolved.append({**item, "resolved_by": resolver, "age_seconds": round(age, 3)})
+        if resolved:
+            await self.emit_llm("terminal_verification_auto_resolved", {
+                "reason": reason,
+                "resolved": resolved,
+                "remaining": list(self.pending_terminal_verifications.values()),
+            })
+        return resolved
+
     def _finish_blocked_by_unverified_terminal(self) -> Optional[Dict[str, Any]]:
-        if not self.pending_terminal_verifications:
+        continuations: List[Dict[str, Any]] = []
+        for sid, session in self.sessions.items():
+            try:
+                session.refresh_status()
+            except Exception:
+                continue
+            if session.last_continuation_prompt:
+                continuations.append({
+                    "session_id": sid,
+                    "continuation_prompt": session.last_continuation_prompt,
+                    "active_app": session.active_app,
+                    "active_command": session.active_command,
+                    "prompt_idle": bool(session.last_prompt_idle),
+                })
+        if not self.pending_terminal_verifications and not continuations:
             return None
         pending = sorted(self.pending_terminal_verifications.values(), key=lambda item: float(item.get("created_at", 0)))
+        if continuations:
+            return {
+                "ok": False,
+                "error": "Nie można zakończyć zadania, bo terminal oczekuje na domknięcie składni shella.",
+                "error_code": "shell_continuation_prompt",
+                "retryable": True,
+                "pending_verifications": pending,
+                "shell_continuations": continuations,
+                "recovery_hint": self._shell_quote_recovery_hint(),
+            }
         return {
             "ok": False,
             "error": "Nie można zakończyć zadania od razu po akcji terminalowej bez sprawdzenia jej wyniku.",
@@ -2133,7 +3353,7 @@ class TerminalAgent:
         for sid, session in self.sessions.items():
             info = session.info(current=(sid == self.current_session_id))
             lines.append(
-                f"- {sid} | current={info['current']} | state={info['state']} | working={info['working']} | active_app={info.get('active_app')} | active_command={info.get('active_command')} | prompt_idle={info.get('prompt_idle')} | pid={info['pid']} | cwd={info['cwd']}"
+                f"- {sid} | current={info['current']} | state={info['state']} | working={info['working']} | active_app={info.get('active_app')} | active_command={info.get('active_command')} | prompt_idle={info.get('prompt_idle')} | continuation_prompt={info.get('continuation_prompt') or '-'} | pid={info['pid']} | cwd={info['cwd']}"
             )
             tail = session.terminal.read(max(200, min(max_chars_per_session, self.cfg.terminal_context_chars)))
             if tail:
@@ -2197,6 +3417,14 @@ class TerminalAgent:
         model = (self.cfg.model or "").lower()
         return self.api_provider == "openai" and ("52625" in base or "fastflow" in base or "flm" in base or "gemma4-it" in model)
 
+    def _base_url_looks_like_ollama(self) -> bool:
+        raw = (self.cfg.base_url or "").strip().lower()
+        if not raw:
+            return False
+        parsed = urlparse(raw)
+        netloc = parsed.netloc or raw
+        return "ollama" in raw or ":11434" in netloc or netloc.endswith("11434")
+
     async def emit_agent(self, level: str, data: str, payload: Optional[Any] = None) -> None:
         message: Dict[str, Any] = {"type": "agent", "level": level, "data": data}
         if payload is not None:
@@ -2207,11 +3435,271 @@ class TerminalAgent:
         self.convo_log.write(event, data)
         await self.hub.emit_llm(event, data)
 
+    def _system_prompt_with_root_goal(self) -> str:
+        block = self.root_goal.system_block() if getattr(self, "root_goal", None) else ""
+        if not block:
+            return SYSTEM_PROMPT
+        return SYSTEM_PROMPT.rstrip() + "\n\n" + block
+
+    def _current_control_step(self, fallback: int = 0) -> int:
+        if self.current_llm_stream_step is not None:
+            return int(self.current_llm_stream_step)
+        if getattr(self, "current_agent_step", 0):
+            return int(self.current_agent_step)
+        return int(fallback or 0)
+
+    async def _register_control_directive(self, source: str, text: str, step: int, reason: str = "") -> Optional[Dict[str, Any]]:
+        try:
+            directive = self.control_directives.register(source, text, step, reason=reason)
+        except Exception as exc:
+            await self.emit_llm("control_directive_failed", {"source": source, "error": repr(exc)})
+            return None
+        await self.emit_llm("control_directive_registered", directive)
+        await self.hub.broadcast(self._status_payload())
+        return directive
+
+    async def _expire_control_directives(self, step: int) -> None:
+        expired = self.control_directives.expire_old(step)
+        for directive in expired:
+            await self.emit_llm("control_directive_expired", directive)
+        if expired:
+            await self.hub.broadcast(self._status_payload())
+
+    async def _consume_control_directive(self, directive_id: str, step: int, reason: str = "") -> Optional[Dict[str, Any]]:
+        directive = self.control_directives.mark_consumed(directive_id, step, reason=reason)
+        if directive:
+            await self.emit_llm("control_directive_consumed", directive)
+            await self.hub.broadcast(self._status_payload())
+        return directive
+
+    def _control_directive_message(self, step: int) -> Optional[Dict[str, str]]:
+        block = self.control_directives.prompt_block(step)
+        if not block:
+            return None
+        return {
+            "role": "user",
+            "content": (
+                "This is not a new human chat message; it is a high-priority runtime control directive. "
+                "Follow human directives over your previous plan, and treat supervisor directives as advisory pivots.\n"
+                f"{block}"
+            ),
+        }
+
+    async def _apply_supervisor_decision(self, decision: Dict[str, Any], step: int) -> None:
+        action = str(decision.get("decision") or "no_action")
+        reason = str(decision.get("reason") or f"supervisor_{action}")
+        directive_text = str(decision.get("directive") or "").strip()
+        directive_id = str(decision.get("source_directive_id") or "").strip()
+        if action == "mark_consumed":
+            if not directive_id:
+                active = self.control_directives.active_directives(current_step=step)
+                directive_id = str(active[0].get("id") or "") if len(active) == 1 else ""
+            if directive_id:
+                await self._consume_control_directive(directive_id, step, reason=reason)
+            return
+        if action in {"add_directive", "replace_directive"} and directive_text:
+            await self._register_control_directive("supervisor", directive_text, step, reason=reason)
+
+    async def _maybe_run_supervisor(self, step: int, trigger: str = "periodic", force: bool = False) -> None:
+        if not self.supervisor.enabled:
+            self.supervisor_pending_reasons.clear()
+            return
+        should_run = bool(force or self.supervisor_pending_reasons or self.supervisor.should_review_periodic(step))
+        if not should_run:
+            return
+        reasons = [trigger] + list(self.supervisor_pending_reasons)
+        self.supervisor_pending_reasons.clear()
+        joined_trigger = ",".join(dict.fromkeys(str(r) for r in reasons if r))[:500]
+        if self.supervisor_task and not self.supervisor_task.done():
+            if joined_trigger:
+                self.supervisor_pending_reasons.append(joined_trigger)
+            await self.emit_llm("supervisor_review_deferred", {
+                "step": step,
+                "trigger": joined_trigger or trigger,
+                "active_trigger": self.supervisor_active_trigger,
+                "reason": "supervisor_review_already_running",
+            })
+            return
+        self.supervisor_active_trigger = joined_trigger or trigger
+        self.supervisor_task = asyncio.create_task(
+            self._run_supervisor_review_background(step, self.supervisor_active_trigger, self.generation)
+        )
+        await self.hub.broadcast(self._status_payload())
+
+    async def _run_supervisor_review_background(self, step: int, trigger: str, generation: int) -> None:
+        try:
+            decision = await self.supervisor.review(self, step, trigger or "periodic")
+            if generation != self.generation:
+                await self.emit_llm("supervisor_review_discarded", {
+                    "step": step,
+                    "trigger": trigger,
+                    "reason": "conversation_generation_changed",
+                })
+                return
+            await self._apply_supervisor_decision(decision, step)
+        except Exception as exc:
+            self.supervisor.last_failure_at = time.time()
+            await self.emit_llm("supervisor_failed", {
+                "step": step,
+                "trigger": trigger,
+                "error": repr(exc),
+                "traceback": traceback.format_exc()[-4000:],
+            })
+        finally:
+            current = asyncio.current_task()
+            if self.supervisor_task is current:
+                self.supervisor_task = None
+                self.supervisor_active_trigger = ""
+            await self.hub.broadcast(self._status_payload())
+
+    def _root_goal_history_stub(self) -> str:
+        payload = self.root_goal.payload(include_summary=True)
+        status = payload.get("status") or "empty"
+        chars = payload.get("goal_summary_chars") or 0
+        return (
+            "[root_user_task_registered]\n"
+            "The full initial user task is stored outside normal chat history and is represented in the system root_user_goal capsule. "
+            f"Root goal status: {status}; summary chars: {chars}.\n"
+            "[/root_user_task_registered]"
+        )
+
+    async def _define_root_goal_from_start_task(self, text: str, source: str) -> None:
+        payload = self.root_goal.start(text, source)
+        await self.emit_llm("root_goal_generation_started", payload)
+        generation_id = self.root_goal.generation_id
+        asyncio.create_task(self._generate_root_goal_summary_task(text, source, generation_id))
+
+    async def _generate_root_goal_summary_task(self, text: str, source: str, generation_id: int) -> None:
+        try:
+            summary = await self._generate_root_goal_summary(text)
+            if self.root_goal.mark_ready(summary, generation_id):
+                await self.emit_llm("root_goal_generation_done", self.root_goal.payload(include_summary=True))
+            else:
+                await self.emit_llm("root_goal_generation_failed", {
+                    "source": source,
+                    "generation_id": generation_id,
+                    "error": "Root goal generation result was stale or empty.",
+                })
+        except Exception as exc:
+            logging.exception("Root goal summary generation failed")
+            if self.root_goal.mark_fallback(repr(exc), generation_id):
+                await self.emit_llm("root_goal_generation_failed", {
+                    "source": source,
+                    "generation_id": generation_id,
+                    "error": repr(exc),
+                })
+                await self.emit_llm("root_goal_fallback_used", self.root_goal.payload(include_summary=True))
+
+    def _root_goal_summary_messages(self, text: str) -> List[Dict[str, Any]]:
+        return [
+            {
+                "role": "system",
+                "content": (
+                    "You compress the user's initial task into a durable mission capsule for an autonomous terminal agent. "
+                    "Do not add new requirements, tools, targets, permissions, or assumptions. Preserve explicit targets, constraints, deliverables, safety boundaries, and success criteria. "
+                    "Write one concise paragraph or compact bullet sentence, 800-1200 characters maximum. Return only the summary text."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "[original_user_task]\n"
+                    f"{text.strip()}\n"
+                    "[/original_user_task]"
+                ),
+            },
+        ]
+
+    @staticmethod
+    def _chat_completion_content(response: Any) -> str:
+        try:
+            choices = getattr(response, "choices", None) or []
+            if choices:
+                message = getattr(choices[0], "message", None)
+                content = getattr(message, "content", None) if message is not None else None
+                if content:
+                    return str(content)
+        except Exception:
+            pass
+        if isinstance(response, dict):
+            try:
+                return str(response["choices"][0]["message"]["content"])
+            except Exception:
+                return ""
+        return ""
+
+    async def _generate_root_goal_summary(self, text: str) -> str:
+        messages = self._root_goal_summary_messages(text)
+        if self.api_provider == "ollama" and not self._ollama_base_url_is_openai_compat():
+            return await self._generate_root_goal_summary_ollama_native(messages)
+        if self.api_provider == "ollama":
+            base_url = self._ollama_openai_base_url()
+            client = AsyncOpenAI(base_url=base_url, api_key=self.cfg.api_key or "ollama")
+        else:
+            if self.client is None:
+                raise RuntimeError("OpenAI-compatible client is not initialized")
+            client = self.client
+        response = await client.chat.completions.create(
+            model=self.cfg.model,
+            messages=self._openai_compatible_request_messages(messages),
+            temperature=0,
+            stream=False,
+        )
+        summary = RootGoalManager.clean_summary(self._chat_completion_content(response), self.root_goal.max_summary_chars)
+        if not summary:
+            raise RuntimeError("root goal summarizer returned empty content")
+        return summary
+
+    async def _generate_root_goal_summary_ollama_native(self, messages: List[Dict[str, Any]]) -> str:
+        payload = {
+            "model": self.cfg.model,
+            "messages": self._ollama_request_messages(messages),
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0},
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.api_key:
+            headers["Authorization"] = f"Bearer {self.cfg.api_key}"
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(self._ollama_chat_url(), headers=headers, json=payload)
+            if response.status_code == 404:
+                compat_client = AsyncOpenAI(base_url=self._ollama_openai_base_url(), api_key=self.cfg.api_key or "ollama")
+                compat_response = await compat_client.chat.completions.create(
+                    model=self.cfg.model,
+                    messages=self._openai_compatible_request_messages(messages),
+                    temperature=0,
+                    stream=False,
+                )
+                summary = self._chat_completion_content(compat_response)
+            else:
+                response.raise_for_status()
+                data = response.json()
+                message = data.get("message") or {}
+                summary = str(message.get("content") or data.get("response") or "")
+        cleaned = RootGoalManager.clean_summary(summary, self.root_goal.max_summary_chars)
+        if not cleaned:
+            raise RuntimeError("root goal summarizer returned empty content")
+        return cleaned
+
     async def reset_conversation(self) -> None:
         self.generation += 1
         self.finished = False
+        self.paused = False
+        self.pause_requested = False
         self.pending_terminal_verifications.clear()
         self.tool_call_recovery_meta.clear()
+        self.tool_failure_counts.clear()
+        self.root_goal.reset()
+        self.control_directives.reset()
+        self.supervisor_pending_reasons.clear()
+        if self.supervisor_task and not self.supervisor_task.done():
+            self.supervisor_task.cancel("conversation_reset")
+        self.supervisor_task = None
+        self.supervisor_active_trigger = ""
+        self.supervisor.last_review_step = 0
+        self.supervisor.last_decision = {}
+        self.supervisor.last_failure_at = None
         self.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         memory_count = self.memory.list_recent(1).get("total_memories", 0) if self.memory else 0
         payload = {"generation": self.generation, "message": "The LLM context has been cleared. The terminal and session memory remain unchanged.", "session_memory_items": memory_count}
@@ -2278,6 +3766,11 @@ class TerminalAgent:
 
     def _build_request_messages(self, emergency: bool = False) -> List[Dict[str, Any]]:
         out = self._compacted_history_for_request(emergency=emergency)
+        system_prompt = self._system_prompt_with_root_goal()
+        if out and out[0].get("role") == "system":
+            out[0] = {**out[0], "content": system_prompt}
+        else:
+            out.insert(0, {"role": "system", "content": system_prompt})
         if self._use_flm_inline_tools():
             # Keep the original system prompt intact, but add a provider-specific
             # transport instruction so FLM does not swallow tool calls internally.
@@ -2285,8 +3778,12 @@ class TerminalAgent:
         memory_message = self._memory_context_message()
         if memory_message:
             out.append(memory_message)
+        directive_message = self._control_directive_message(step=self._current_control_step())
+        if directive_message:
+            out.append(directive_message)
         out.append(self._terminal_context_message(emergency=emergency))
-        return self._fit_request_messages(out, emergency=emergency)
+        fitted = self._fit_request_messages(out, emergency=emergency)
+        return self._sanitize_tool_call_sequence_for_request(fitted, emergency=emergency)
 
     @staticmethod
     def _message_chars(message: Dict[str, Any]) -> int:
@@ -2366,6 +3863,124 @@ class TerminalAgent:
             return out
         if role != "system" and len(content) > generic_limit:
             out["content"] = self._trim_text_middle(content, generic_limit)
+        return out
+
+    @staticmethod
+    def _tool_call_id(tc: Dict[str, Any], fallback: str = "") -> str:
+        return str((tc or {}).get("id") or fallback or "")
+
+    @staticmethod
+    def _tool_call_name(tc: Dict[str, Any]) -> str:
+        fn = (tc or {}).get("function") or {}
+        return str(fn.get("name") or "unknown_tool")
+
+    def _ensure_tool_call_ids(self, tool_calls: List[Dict[str, Any]], step: int) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for idx, tc in enumerate(tool_calls or []):
+            item = to_jsonable(tc)
+            if not isinstance(item, dict):
+                continue
+            item = dict(item)
+            if not item.get("id"):
+                item["id"] = f"call_repaired_{step}_{int(time.time() * 1000)}_{idx}"
+                self.convo_log.write("tool_call_id_repaired", {
+                    "step": step,
+                    "index": idx,
+                    "generated_tool_call_id": item["id"],
+                    "tool_name": self._tool_call_name(item),
+                })
+            item.setdefault("type", "function")
+            fn = item.get("function")
+            if not isinstance(fn, dict):
+                fn = {}
+            else:
+                fn = dict(fn)
+            if "arguments" in fn and not isinstance(fn.get("arguments"), str):
+                fn["arguments"] = json.dumps(to_jsonable(fn.get("arguments") or {}), ensure_ascii=False, default=str)
+            item["function"] = fn
+            out.append(item)
+        return out
+
+    @staticmethod
+    def _synthetic_tool_result_content(reason: str, tool_name: str) -> str:
+        return json.dumps({
+            "ok": False,
+            "error_code": "tool_call_not_executed",
+            "error": f"Runtime did not execute this queued tool call: {reason}",
+            "tool_name": tool_name,
+            "retryable": True,
+            "synthetic_tool_result": True,
+        }, ensure_ascii=False)
+
+    def _sanitize_tool_call_sequence_for_request(self, messages: List[Dict[str, Any]], emergency: bool = False) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        repairs: List[Dict[str, Any]] = []
+        i = 0
+        while i < len(messages):
+            msg = dict(messages[i])
+            role = str(msg.get("role") or "")
+            if role == "tool":
+                repairs.append({
+                    "kind": "orphan_tool_message_converted",
+                    "tool_call_id": msg.get("tool_call_id"),
+                })
+                content = self._trim_text_middle(self._ollama_content_text(msg.get("content")), 1200 if not emergency else 500)
+                out.append({
+                    "role": "user",
+                    "content": f"[orphan_tool_result]\nA tool result was found without a directly preceding assistant tool_call, so it was converted to text for request compatibility.\n{content}\n[/orphan_tool_result]",
+                })
+                i += 1
+                continue
+
+            if role == "assistant" and msg.get("tool_calls"):
+                normalized_calls = self._ensure_tool_call_ids(to_jsonable(msg.get("tool_calls") or []), step=0)
+                msg["tool_calls"] = normalized_calls
+                if msg.get("content") is None:
+                    msg["content"] = None
+                out.append(msg)
+                expected = [self._tool_call_id(tc) for tc in normalized_calls if self._tool_call_id(tc)]
+                seen: Set[str] = set()
+                j = i + 1
+                while j < len(messages) and str(messages[j].get("role") or "") == "tool":
+                    tool_msg = dict(messages[j])
+                    tid = str(tool_msg.get("tool_call_id") or "")
+                    if tid in expected and tid not in seen:
+                        seen.add(tid)
+                        out.append(tool_msg)
+                    else:
+                        repairs.append({
+                            "kind": "unmatched_tool_message_omitted",
+                            "tool_call_id": tid,
+                            "after_assistant_index": i,
+                        })
+                    j += 1
+                for tc in normalized_calls:
+                    call_id = self._tool_call_id(tc)
+                    if call_id and call_id not in seen:
+                        repairs.append({
+                            "kind": "missing_tool_result_synthesized",
+                            "tool_call_id": call_id,
+                            "tool_name": self._tool_call_name(tc),
+                            "after_assistant_index": i,
+                        })
+                        out.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": self._synthetic_tool_result_content("request history had an assistant tool_call without a matching tool response", self._tool_call_name(tc)),
+                        })
+                i = j
+                continue
+
+            out.append(msg)
+            i += 1
+
+        if repairs:
+            self.convo_log.write("tool_history_sequence_repaired", {
+                "repairs": repairs,
+                "message_count_before": len(messages),
+                "message_count_after": len(out),
+                "emergency": emergency,
+            })
         return out
 
     def _safe_recent_suffix(self, history: List[Dict[str, Any]], keep_count: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -2548,6 +4163,7 @@ class TerminalAgent:
             "extra_body": self._extra_body(),
             "flm_tools_mode": self.cfg.flm_tools_mode,
             "flm_inline_tools_active": self._use_flm_inline_tools(),
+            "native_tooling_disabled": self.native_tooling_disabled,
             "request_chars_estimate": self._messages_chars(request_messages),
             "request_message_count": len(request_messages),
             "context_budget_chars": self.cfg.max_request_chars,
@@ -2557,7 +4173,7 @@ class TerminalAgent:
         })
 
     def _extra_body(self) -> Dict[str, Any]:
-        if self.api_provider == "ollama":
+        if self.api_provider == "ollama" or self._base_url_looks_like_ollama():
             return {}
         enable_thinking = self.cfg.reasoning_effort != "none"
         return {
@@ -2571,7 +4187,18 @@ class TerminalAgent:
         if not display_content:
             return
         snapshot = self._terminal_context_block()
-        self.messages.append({"role": "user", "content": display_content})
+        if self.root_goal.is_start_source(source):
+            await self._define_root_goal_from_start_task(display_content, source)
+            self.messages.append({"role": "user", "content": self._root_goal_history_stub()})
+        else:
+            self.messages.append({"role": "user", "content": display_content})
+            if source == "chat" and (self.running or self.paused):
+                await self._register_control_directive(
+                    "human",
+                    display_content,
+                    self._current_control_step(),
+                    reason="human_chat_during_agent_run",
+                )
         await self.emit_llm("user_message", {"source": source, "content": display_content, "terminal_snapshot_at_receive": snapshot})
         asyncio.create_task(self.run_loop(max_steps=step_limit, source=source))
 
@@ -2585,10 +4212,17 @@ class TerminalAgent:
         if self.lock.locked():
             await self.emit_agent("info", "The agent is already running; the message was added to the conversation.")
             return
+        if self.paused and source != "resume":
+            await self.emit_llm("agent_paused", {"source": source, "reason": "run_loop_start_blocked_by_pause"})
+            await self.hub.broadcast(self._status_payload())
+            return
         async with self.lock:
             run_generation = self.generation
             self.running = True
             self.finished = False
+            if source == "resume":
+                self.paused = False
+                self.pause_requested = False
             steps_limit = max(1, int(self.cfg.max_steps))
             if max_steps is not None and int(max_steps) != steps_limit:
                 await self.emit_llm("step_limit_override_ignored", {
@@ -2602,12 +4236,19 @@ class TerminalAgent:
             malformed_tool_call_retries_left = max(1, self.cfg.empty_retries)
             described_action_retries_left = max(12, self.cfg.empty_retries * 4)
             non_tool_continuation_retries_left = max(8, self.cfg.empty_retries * 3)
-            await self.hub.broadcast({"type": "status", "agent_running": True})
+            await self.hub.broadcast(self._status_payload())
             try:
                 for step in range(1, steps_limit + 1):
+                    self.current_agent_step = step
+                    if self.pause_requested:
+                        self.paused = True
+                        await self.emit_llm("agent_paused", {"source": source, "step": step, "reason": "pause_requested_before_llm_step"})
+                        break
                     if run_generation != self.generation:
                         await self.emit_agent("info", "The previous agent run was interrupted because the conversation context was cleared.")
                         break
+                    await self._expire_control_directives(step)
+                    await self._maybe_run_supervisor(step, trigger="periodic")
                     logging.info("LLM step %s/%s source=%s", step, steps_limit, source)
                     assistant_dict: Optional[Dict[str, Any]] = None
                     stream_payload: Optional[Dict[str, Any]] = None
@@ -2674,6 +4315,33 @@ class TerminalAgent:
                         await self.emit_agent("info", "Discarding a response from the old context after the conversation was cleared.")
                         break
 
+                    if bool(stream_payload.get("paused_by_user")):
+                        self.paused = True
+                        await self.emit_llm("agent_paused", {
+                            "source": source,
+                            "step": step,
+                            "stream_id": stream_payload.get("stream_id"),
+                            "reason": stream_payload.get("skip_reason") or "pause_requested",
+                        })
+                        break
+
+                    if bool(stream_payload.get("skipped_by_user")):
+                        nudge = (
+                            "The human skipped the previous generation because it appeared to be looping, repetitive, or unproductive. "
+                            "Do not continue or restate that partial text. Inspect the latest terminal/tool/session state and choose the next useful action in the active tool-calling mode. "
+                            "If the previous approach was stuck, pivot to a different approach instead of repeating it."
+                        )
+                        self.messages.append({"role": "user", "content": nudge})
+                        await self.emit_llm("generation_skip_nudge_added", {
+                            "step": step,
+                            "stream_id": stream_payload.get("stream_id"),
+                            "nudge": nudge,
+                            "partial_content_chars": len(str(stream_payload.get("content") or "")),
+                            "partial_thinking_chars": len(str(stream_payload.get("thinking") or "")),
+                        })
+                        await self._maybe_run_supervisor(step, trigger="generation_skipped", force=True)
+                        continue
+
                     native_tool_calls = assistant_dict.get("tool_calls") or []
                     content = str(assistant_dict.get("content") or "")
                     thinking = str(stream_payload.get("thinking") or "")
@@ -2726,6 +4394,12 @@ class TerminalAgent:
                                     correction="On the next action, use the active tool-calling mode correctly: API-native tool_calls in normal mode, or exact FLM inline format in inline mode.",
                                     details={"recovered_count": len(recovered_tool_calls), "recovery_meta": recovery_meta},
                                 ))
+
+                    if tool_calls:
+                        tool_calls = self._ensure_tool_call_ids(tool_calls, step)
+                        assistant_dict["tool_calls"] = tool_calls
+                        stream_payload["tool_calls"] = tool_calls
+                        stream_payload["tool_calls_count"] = len(tool_calls)
 
                     history_msg = {k: v for k, v in assistant_dict.items() if k != "thinking"}
                     if not tool_calls and history_msg.get("content") is None:
@@ -2821,12 +4495,26 @@ class TerminalAgent:
                         logging.info("LLM produced no tool calls but content looks like task completion; stopping loop")
                         break
 
+                    executed_tool_call_ids: Set[str] = set()
+                    tool_loop_stop_reason = ""
                     for tc in tool_calls:
+                        call_id = self._tool_call_id(tc)
                         discipline_events.extend(await self._execute_tool_call(tc, step))
+                        if call_id:
+                            executed_tool_call_ids.add(call_id)
                         if self.finished or run_generation != self.generation:
+                            tool_loop_stop_reason = "finish_task completed" if self.finished else "conversation generation changed"
                             break
+                    if tool_loop_stop_reason and run_generation == self.generation:
+                        await self._append_unexecuted_tool_results(tool_calls, executed_tool_call_ids, step, tool_loop_stop_reason)
                     if discipline_events and run_generation == self.generation and not self.finished:
                         await self._append_tool_discipline_feedback(step, discipline_events)
+                    if run_generation == self.generation and not self.finished and self.supervisor_pending_reasons:
+                        await self._maybe_run_supervisor(step, trigger="post_tool", force=True)
+                    if self.pause_requested and run_generation == self.generation and not self.finished:
+                        self.paused = True
+                        await self.emit_llm("agent_paused", {"source": source, "step": step, "reason": "pause_requested_after_tool_step"})
+                        break
                     if self.finished or run_generation != self.generation:
                         break
                 else:
@@ -2838,13 +4526,13 @@ class TerminalAgent:
                 await self.hub.emit_llm("error", err)
             finally:
                 self.running = False
-                await self.hub.broadcast({"type": "status", "agent_running": False})
+                self.current_agent_step = 0
+                await self.hub.broadcast(self._status_payload())
 
     async def _stream_chat_completion(self, request_messages: List[Dict[str, Any]], step: int, source: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         stream_id = f"s{int(time.time() * 1000)}_{step}"
-        start_payload = {"stream_id": stream_id, "step": step, "source": source, "model": self.cfg.model, "reasoning_effort": self.cfg.reasoning_effort}
+        start_payload = {"stream_id": stream_id, "step": step, "source": source, "model": self.cfg.model, "reasoning_effort": self.cfg.reasoning_effort, "skippable": True}
         self.convo_log.write("stream_start", start_payload)
-        await self.hub.broadcast({"type": "llm_stream_start", "data": start_payload})
 
         content_parts: List[str] = []
         thinking_parts: List[str] = []
@@ -2855,9 +4543,86 @@ class TerminalAgent:
         finish_reason: Optional[str] = None
         chunks_seen = 0
         usage: Any = None
+        stream: Any = None
+
+        self.current_llm_stream_id = stream_id
+        self.current_llm_stream_step = step
+        self.current_llm_stream_task = asyncio.current_task()
+        self.skip_generation_requested = False
+        self.skip_generation_source = None
+        self.skip_generation_requested_at = None
+        await self.hub.broadcast({"type": "llm_stream_start", "data": start_payload})
+        await self.hub.broadcast(self._status_payload())
+
+        def clear_stream_state() -> None:
+            if self.current_llm_stream_id != stream_id:
+                return
+            self.current_llm_stream_id = None
+            self.current_llm_stream_step = None
+            self.current_llm_stream_task = None
+            self.skip_generation_requested = False
+            self.skip_generation_source = None
+            self.skip_generation_requested_at = None
+
+        async def finish_skipped(reason: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            nonlocal stream
+            if stream is not None:
+                await self._close_stream_quietly(stream)
+            content = "".join(content_parts)
+            thinking = "".join(thinking_parts)
+            partial_tool_calls = inline_tool_calls or self._finalize_tool_calls(tool_acc)
+            paused_by_user = bool(self.pause_requested or self.skip_generation_source == "pause")
+            done_payload = {
+                "stream_id": stream_id,
+                "step": step,
+                "finish_reason": "paused" if paused_by_user else "skipped",
+                "chunks_seen": chunks_seen,
+                "content": content,
+                "thinking": thinking,
+                "tool_calls": [],
+                "tool_calls_count": 0,
+                "native_tool_calls_count": 0,
+                "inline_tool_calls_count": 0,
+                "inline_tool_call_recovery": {},
+                "stream_interrupted_for_inline_tool_call": False,
+                "usage": usage,
+                "skipped_by_user": not paused_by_user,
+                "paused_by_user": paused_by_user,
+                "skip_reason": reason,
+                "skip_source": self.skip_generation_source,
+                "skip_requested_at": self.skip_generation_requested_at,
+                "partial_stream_discarded_from_history": True,
+                "partial_tool_calls_discarded": len(partial_tool_calls),
+            }
+            self.convo_log.write("stream_done", done_payload)
+            await self.hub.broadcast({"type": "llm_stream_done", "stream_id": stream_id, "data": done_payload})
+            await self.emit_llm("generation_skipped", {
+                "stream_id": stream_id,
+                "step": step,
+                "reason": reason,
+                "source": self.skip_generation_source,
+                "chunks_seen": chunks_seen,
+                "partial_content_chars": len(content),
+                "partial_thinking_chars": len(thinking),
+                "partial_tool_calls_discarded": len(partial_tool_calls),
+            })
+            clear_stream_state()
+            await self.hub.broadcast(self._status_payload())
+            return {"role": "assistant", "content": None}, done_payload
 
         try:
+            if self._skip_requested_for_stream(stream_id):
+                return await finish_skipped("requested_before_stream_opened")
             stream = await self._open_stream(request_messages)
+            if self._skip_requested_for_stream(stream_id):
+                return await finish_skipped("requested_after_stream_opened")
+        except asyncio.CancelledError:
+            if self._skip_requested_for_stream(stream_id):
+                self._uncancel_current_task()
+                return await finish_skipped("cancelled_by_skip_request_before_first_chunk")
+            clear_stream_state()
+            await self.hub.broadcast(self._status_payload())
+            raise
         except Exception as exc:
             error_payload = {
                 "stream_id": stream_id,
@@ -2875,9 +4640,13 @@ class TerminalAgent:
             self.convo_log.write("stream_error", error_payload)
             await self.hub.broadcast({"type": "llm_stream_delta", "stream_id": stream_id, "kind": "content", "text": f"[stream error before first chunk] {exc!r}"})
             await self.hub.broadcast({"type": "llm_stream_done", "stream_id": stream_id, "data": error_payload})
+            clear_stream_state()
+            await self.hub.broadcast(self._status_payload())
             raise
         try:
             async for chunk in stream:
+                if self._skip_requested_for_stream(stream_id):
+                    return await finish_skipped("requested_during_stream")
                 chunks_seen += 1
                 chunk_json = to_jsonable(chunk)
                 self.convo_log.write("stream_chunk", {"stream_id": stream_id, "step": step, "chunk": chunk_json})
@@ -2923,7 +4692,18 @@ class TerminalAgent:
                             break
                 if stop_stream_for_inline_tool:
                     break
+                if self._skip_requested_for_stream(stream_id):
+                    return await finish_skipped("requested_after_chunk")
+        except asyncio.CancelledError:
+            if self._skip_requested_for_stream(stream_id):
+                self._uncancel_current_task()
+                return await finish_skipped("cancelled_by_skip_request")
+            clear_stream_state()
+            await self.hub.broadcast(self._status_payload())
+            raise
         except Exception as exc:
+            if self._skip_requested_for_stream(stream_id):
+                return await finish_skipped(f"interrupted_after_skip_request: {exc!r}")
             partial_content = "".join(content_parts)
             partial_thinking = "".join(thinking_parts)
             partial_tool_calls = inline_tool_calls or self._finalize_tool_calls(tool_acc)
@@ -2944,6 +4724,8 @@ class TerminalAgent:
             self.convo_log.write("stream_error", error_payload)
             await self.hub.broadcast({"type": "llm_stream_delta", "stream_id": stream_id, "kind": "content", "text": f"[stream interrupted; retrying if transient] {exc!r}"})
             await self.hub.broadcast({"type": "llm_stream_done", "stream_id": stream_id, "data": error_payload})
+            clear_stream_state()
+            await self.hub.broadcast(self._status_payload())
             raise
 
         content = "".join(content_parts)
@@ -2971,6 +4753,8 @@ class TerminalAgent:
         }
         self.convo_log.write("stream_done", done_payload)
         await self.hub.broadcast({"type": "llm_stream_done", "stream_id": stream_id, "data": done_payload})
+        clear_stream_state()
+        await self.hub.broadcast(self._status_payload())
         return assistant_dict, done_payload
 
     @staticmethod
@@ -3031,6 +4815,89 @@ class TerminalAgent:
             out.append(item)
         return out
 
+    def _openai_compatible_inline_tool_messages(self, request_messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Return text-only messages that instruct weaker backends to emit inline tool calls."""
+        out: List[Dict[str, Any]] = []
+        has_inline_prompt = False
+        for msg in self._openai_compatible_request_messages(request_messages):
+            role = str(msg.get("role") or "user")
+            content = self._ollama_content_text(msg.get("content"))
+            if "[FLM INLINE TOOL MODE]" in content:
+                has_inline_prompt = True
+            if role == "tool":
+                tool_call_id = str(msg.get("tool_call_id") or "")
+                tool_name = str(msg.get("name") or self.tool_call_names.get(tool_call_id) or "tool")
+                out.append({
+                    "role": "user",
+                    "content": f"[tool_result name={tool_name}]\n{content}\n[/tool_result]",
+                })
+                continue
+            if role not in {"system", "user", "assistant"}:
+                role = "user"
+            item: Dict[str, Any] = {"role": role, "content": content}
+            if msg.get("tool_calls"):
+                calls_json = json.dumps(to_jsonable(msg.get("tool_calls")), ensure_ascii=False, default=str)
+                prefix = (content + "\n") if content else ""
+                item["content"] = f"{prefix}[assistant_tool_call]\n{calls_json}\n[/assistant_tool_call]"
+            out.append(item)
+        if not has_inline_prompt:
+            insert_at = 1 if out and out[0].get("role") == "system" else 0
+            out.insert(insert_at, {"role": "system", "content": FLM_INLINE_TOOL_MODE_PROMPT})
+        return out
+
+    @staticmethod
+    def _llm_error_status_code(exc: Exception) -> Optional[int]:
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            try:
+                return int(status)
+            except Exception:
+                pass
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        if status is not None:
+            try:
+                return int(status)
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _llm_error_text(exc: Exception) -> str:
+        parts = [repr(exc)]
+        response = getattr(exc, "response", None)
+        if response is not None:
+            try:
+                parts.append(str(response.text))
+            except Exception:
+                pass
+        return "\n".join(part for part in parts if part)
+
+    def _should_retry_without_native_tools(self, exc: Exception, provider_label: str, include_tools: bool) -> bool:
+        if not include_tools or self._is_context_length_error(exc):
+            return False
+        label = str(provider_label or "").lower()
+        if self.api_provider != "ollama" and "ollama" not in label and not self._base_url_looks_like_ollama():
+            return False
+        status = self._llm_error_status_code(exc)
+        error_text = self._llm_error_text(exc).lower()
+        if status in {400, 422}:
+            return True
+        return any(token in error_text for token in ("tool", "function", "template", "tool_choice"))
+
+    async def _disable_native_tooling_for_backend(self, provider_label: str, exc: Exception, attempted_tool_choice: Any = None) -> None:
+        if not self.native_tooling_disabled:
+            self.native_tooling_disabled = True
+            self.native_tooling_disabled_reason = self._llm_error_text(exc)[:1200]
+        await self.emit_llm("native_tooling_disabled", {
+            "provider": provider_label,
+            "model": self.cfg.model,
+            "status_code": self._llm_error_status_code(exc),
+            "attempted_tool_choice": attempted_tool_choice,
+            "error": self._llm_error_text(exc)[:2000],
+            "action": "Retrying without backend-native tools. TALK will ask the model to emit inline <|tool_call> blocks and recover them from streamed text.",
+        })
+
     async def _open_openai_compatible_stream(
         self,
         request_messages: List[Dict[str, Any]],
@@ -3042,19 +4909,23 @@ class TerminalAgent:
         include_tools: bool = True,
         tool_choice: Optional[str] = None,
         provider_label: str = "openai",
+        inline_tool_prompt: bool = False,
     ) -> Any:
         chat_client = client or AsyncOpenAI(base_url=base_url, api_key=api_key or "EMPTY")
+        effective_include_tools = bool(include_tools and not self.native_tooling_disabled)
+        if self.native_tooling_disabled:
+            inline_tool_prompt = True
         kwargs: Dict[str, Any] = {
             "model": self.cfg.model,
-            "messages": self._openai_compatible_request_messages(request_messages),
+            "messages": self._openai_compatible_inline_tool_messages(request_messages) if inline_tool_prompt and not effective_include_tools else self._openai_compatible_request_messages(request_messages),
             "temperature": self.cfg.temperature,
             "stream": True,
         }
-        if include_tools:
+        if effective_include_tools:
             kwargs["tools"] = TOOLS
         if extra_body:
             kwargs["extra_body"] = extra_body
-        if include_tools and (tool_choice or "auto") != "omit":
+        if effective_include_tools and (tool_choice or "auto") != "omit":
             kwargs["tool_choice"] = tool_choice or "auto"
         try:
             return await chat_client.chat.completions.create(**kwargs)
@@ -3068,7 +4939,28 @@ class TerminalAgent:
                     "error": repr(exc),
                 })
                 kwargs["tool_choice"] = "auto"
-                return await chat_client.chat.completions.create(**kwargs)
+                try:
+                    return await chat_client.chat.completions.create(**kwargs)
+                except Exception as retry_exc:
+                    if self._should_retry_without_native_tools(retry_exc, provider_label, effective_include_tools):
+                        await self._disable_native_tooling_for_backend(provider_label, retry_exc, attempted_tool_choice="auto")
+                        fallback_kwargs = {
+                            "model": self.cfg.model,
+                            "messages": self._openai_compatible_inline_tool_messages(request_messages),
+                            "temperature": self.cfg.temperature,
+                            "stream": True,
+                        }
+                        return await chat_client.chat.completions.create(**fallback_kwargs)
+                    raise
+            if self._should_retry_without_native_tools(exc, provider_label, effective_include_tools):
+                await self._disable_native_tooling_for_backend(provider_label, exc, attempted_tool_choice=kwargs.get("tool_choice"))
+                fallback_kwargs = {
+                    "model": self.cfg.model,
+                    "messages": self._openai_compatible_inline_tool_messages(request_messages),
+                    "temperature": self.cfg.temperature,
+                    "stream": True,
+                }
+                return await chat_client.chat.completions.create(**fallback_kwargs)
             raise
 
     def _ollama_chat_url(self) -> str:
@@ -3223,14 +5115,17 @@ class TerminalAgent:
 
     def _open_ollama_stream(self, request_messages: List[Dict[str, Any]]) -> Any:
         url = self._ollama_chat_url()
+        use_native_tools = not self.native_tooling_disabled
+        payload_messages = request_messages if use_native_tools else self._openai_compatible_inline_tool_messages(request_messages)
         payload: Dict[str, Any] = {
             "model": self.cfg.model,
-            "messages": self._ollama_request_messages(request_messages),
-            "tools": TOOLS,
+            "messages": self._ollama_request_messages(payload_messages),
             "stream": True,
             "think": self._ollama_think_value(),
             "options": {"temperature": self.cfg.temperature},
         }
+        if use_native_tools:
+            payload["tools"] = TOOLS
         headers = {"Content-Type": "application/json"}
         if self.cfg.api_key:
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
@@ -3255,6 +5150,12 @@ class TerminalAgent:
                                 ],
                             })
                             fallback_stream = await self._open_ollama_openai_compat_stream(request_messages, reason="native_api_chat_404")
+                            async for fallback_chunk in fallback_stream:
+                                yield fallback_chunk
+                            return
+                        if self._should_retry_without_native_tools(exc, "ollama-native", use_native_tools):
+                            await self._disable_native_tooling_for_backend("ollama-native", exc, attempted_tool_choice="native-tools")
+                            fallback_stream = self._open_ollama_stream(request_messages)
                             async for fallback_chunk in fallback_stream:
                                 yield fallback_chunk
                             return
@@ -3817,6 +5718,9 @@ class TerminalAgent:
             "- Tool arguments must be exactly one valid JSON object, with quoted keys, JSON booleans/null, and no comments or debug/truncation artifacts.",
             "- Do not use XML/HTML parameter tags such as <param_value>, <text_value>, <newline_param_value>, or closing tag fragments.",
             "- terminal_send_text requires a non-empty text argument; put the command inside the JSON text value.",
+            "- For multiline or quote-heavy shell text, avoid echo -e \"...\". Use a quoted heredoc: cat <<'EOF' ... EOF.",
+            "- If you see dquote>, quote>, bquote>, heredoc>, pipe>, cmdsubst>, or math>, send CTRL_C to that session_id, verify with terminal_read, then retry safely.",
+            "- If the same action failed twice, do not repeat it. Pivot: change the hypothesis, tool, session, command family, or ask for missing context.",
             "- A bare tool prefix such as <|tool_call>call:terminal_send_text is incomplete; use terminal_list_sessions/terminal_read until you have a complete command.",
             "- Do not include unknown keys. Do not include request-truncation notes or parser artifacts.",
             "- Required arguments must be present and non-empty.",
@@ -3851,6 +5755,25 @@ class TerminalAgent:
             "events": unique,
             "feedback": feedback,
         })
+
+    def _tool_failure_signature(self, name: str, args: Dict[str, Any], result: Dict[str, Any]) -> str:
+        stable_args = to_jsonable(args)
+        if isinstance(stable_args, dict):
+            stable_args = {key: stable_args.get(key) for key in sorted(stable_args)}
+        return json.dumps({
+            "name": name,
+            "args": stable_args,
+            "error_code": result.get("error_code"),
+            "error": str(result.get("error") or "")[:300],
+        }, ensure_ascii=False, sort_keys=True, default=str)
+
+    def _record_tool_failure(self, name: str, args: Dict[str, Any], result: Dict[str, Any]) -> int:
+        if not hasattr(self, "tool_failure_counts"):
+            self.tool_failure_counts = {}
+        signature = self._tool_failure_signature(name, args, result)
+        count = int(self.tool_failure_counts.get(signature, 0)) + 1
+        self.tool_failure_counts[signature] = count
+        return count
 
     def _remember_recovered_tool_call_meta(self, tool_calls: List[Dict[str, Any]], recovery_meta: Dict[str, Any]) -> None:
         call_recovery = recovery_meta.get("call_recovery") if isinstance(recovery_meta, dict) else None
@@ -4066,6 +5989,22 @@ class TerminalAgent:
                 result["ignored_args"] = parse_meta["ignored_args"]
             if parse_meta.get("parse_notes"):
                 result["arg_parse_notes"] = parse_meta["parse_notes"]
+            repeated_failure_count = 0
+            if not bool(result.get("ok", True)):
+                repeated_failure_count = self._record_tool_failure(name, args, result)
+                result["repeated_failure_count"] = repeated_failure_count
+                if repeated_failure_count >= 2:
+                    await self.emit_llm("repeated_tool_failure_pivot", {
+                        "step": step,
+                        "tool_name": name,
+                        "count": repeated_failure_count,
+                        "args": args,
+                        "error": result.get("error"),
+                        "error_code": result.get("error_code"),
+                        "instruction": "Do not repeat the same failed action again. Change the approach: use a different tool, simpler diagnostic command, different session, different hypothesis, or ask for missing context.",
+                    })
+                    if repeated_failure_count == 2:
+                        self.supervisor_pending_reasons.append(f"repeated_tool_failure:{name}")
             if not bool(result.get("ok", True)) and result.get("error_code") in {"session_busy", "session_working"}:
                 await self.emit_llm("tool_resource_working", {
                     "step": step,
@@ -4080,23 +6019,53 @@ class TerminalAgent:
                     "retryable": result.get("retryable"),
                     "recovery_hint": result.get("recovery_hint"),
                 })
-            elif not bool(result.get("ok", True)) and result.get("error_code") == "verification_required":
+            elif name != "finish_task" and not bool(result.get("ok", True)) and result.get("error_code") in {"shell_command_incomplete", "shell_continuation_prompt"}:
+                await self.emit_llm("terminal_shell_safety_blocked", {
+                    "step": step,
+                    "tool_name": name,
+                    "error": result.get("error"),
+                    "error_code": result.get("error_code"),
+                    "session_id": result.get("session_id") or args.get("session_id"),
+                    "quote_state": result.get("quote_state"),
+                    "continuation_prompt": result.get("continuation_prompt"),
+                    "retryable": result.get("retryable"),
+                    "recovery_hint": result.get("recovery_hint"),
+                })
+                discipline_events.append(self._tool_discipline_event(
+                    kind="shell_command_safety",
+                    tool_name=name,
+                    violation="The shell command is incomplete or left the terminal at a shell continuation prompt.",
+                    correction="Do not repeat the same command. If a continuation prompt is visible, send CTRL_C, verify with terminal_read, then retry using a quoted heredoc or a simpler printf command.",
+                    details={
+                        "error": result.get("error"),
+                        "error_code": result.get("error_code"),
+                        "quote_state": result.get("quote_state"),
+                        "continuation_prompt": result.get("continuation_prompt"),
+                        "recovery_hint": result.get("recovery_hint"),
+                        "repeated_failure_count": repeated_failure_count,
+                    },
+                ))
+            elif not bool(result.get("ok", True)) and result.get("error_code") in {"verification_required", "shell_continuation_prompt"}:
+                self.supervisor_pending_reasons.append(f"verification_required:{name}")
                 await self.emit_llm("finish_verification_required", {
                     "step": step,
                     "tool_name": name,
                     "error": result.get("error"),
                     "pending_verifications": result.get("pending_verifications"),
+                    "shell_continuations": result.get("shell_continuations"),
                     "recovery_hint": result.get("recovery_hint"),
                 })
                 discipline_events.append(self._tool_discipline_event(
                     kind="premature_finish_task",
                     tool_name=name,
                     violation="You tried to finish immediately after terminal action(s) without verifying their output.",
-                    correction="Call terminal_read for each pending session, inspect the output, wait/read again if needed, and only then call finish_task with the verified outcome.",
+                    correction="Call terminal_read for each pending session. If a shell continuation prompt is visible, send CTRL_C, verify the shell prompt returned, and only then call finish_task with the verified outcome.",
                     details={
                         "error": result.get("error"),
                         "pending_verifications": result.get("pending_verifications"),
+                        "shell_continuations": result.get("shell_continuations"),
                         "recovery_hint": result.get("recovery_hint"),
+                        "repeated_failure_count": repeated_failure_count,
                     },
                 ))
             elif not bool(result.get("ok", True)) and result.get("error_code") == "missing_required_argument":
@@ -4113,21 +6082,25 @@ class TerminalAgent:
                     kind="missing_required_argument",
                     tool_name=name,
                     violation=f"Required argument {result.get('argument') or '<unknown>'} was missing, so the tool could not execute the intended action.",
-                    correction="Re-issue the same intended action with a complete JSON argument object in the active tool mode. Do not use XML/HTML parameter tags; put command text in terminal_send_text.text.",
+                    correction="Re-issue the intended action once with a complete JSON argument object in the active tool mode. If this same argument failure repeats, stop retrying and choose a different route such as terminal_list_sessions or terminal_read.",
                     details={
                         "error": result.get("error"),
                         "args": args,
                         "received_args": result.get("received_args"),
                         "recovery_hint": result.get("recovery_hint"),
+                        "repeated_failure_count": repeated_failure_count,
                     },
                 ))
             elif not bool(result.get("ok", True)):
+                correction = "Read the tool error, fix the arguments or choose the correct next tool. Verify paths and required fields before retrying."
+                if repeated_failure_count >= 2:
+                    correction = "This same action has failed repeatedly. Do not retry it again. Pivot now: change the hypothesis, use a different tool or session, simplify the diagnostic step, or ask for missing context."
                 discipline_events.append(self._tool_discipline_event(
                     kind="tool_result_error",
                     tool_name=name,
                     violation="The tool call returned ok=false, so the previous tool invocation was not successful.",
-                    correction="Read the tool error, fix the arguments or choose the correct next tool. Verify paths and required fields before retrying.",
-                    details={"error": result.get("error"), "args": args, "received_args": result.get("received_args")},
+                    correction=correction,
+                    details={"error": result.get("error"), "args": args, "received_args": result.get("received_args"), "repeated_failure_count": repeated_failure_count},
                 ))
             result_payload = {
                 "step": step,
@@ -4185,6 +6158,39 @@ class TerminalAgent:
                 "pending_verifications": result.get("pending_verifications"),
             })
         return discipline_events
+
+    async def _append_unexecuted_tool_result(self, tc: Dict[str, Any], step: int, reason: str) -> None:
+        call_id = self._tool_call_id(tc)
+        if not call_id:
+            return
+        name = self._tool_call_name(tc)
+        result = json.loads(self._synthetic_tool_result_content(reason, name))
+        result_payload = {
+            "step": step,
+            "tool_call_id": call_id,
+            "name": name,
+            "args": {},
+            "result": result,
+            "ui_hidden": True,
+            "synthetic": True,
+        }
+        await self.emit_llm("tool_result", result_payload)
+        self.tool_call_names[call_id] = name
+        self.messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, ensure_ascii=False)})
+
+    async def _append_unexecuted_tool_results(self, tool_calls: List[Dict[str, Any]], executed_ids: Set[str], step: int, reason: str) -> None:
+        missing = [tc for tc in tool_calls or [] if self._tool_call_id(tc) and self._tool_call_id(tc) not in executed_ids]
+        if not missing:
+            return
+        await self.emit_llm("unexecuted_tool_results_synthesized", {
+            "step": step,
+            "reason": reason,
+            "count": len(missing),
+            "tool_call_ids": [self._tool_call_id(tc) for tc in missing],
+            "tool_names": [self._tool_call_name(tc) for tc in missing],
+        })
+        for tc in missing:
+            await self._append_unexecuted_tool_result(tc, step, reason)
 
     async def _start_tool_execution_stream(self, step: int, tool_call_id: Any, name: str) -> str:
         safe_name = re.sub(r"[^A-Za-z0-9_]+", "_", name or "tool")[:40]
@@ -4268,10 +6274,12 @@ class TerminalAgent:
         snapshot = terminal.read(self.cfg.terminal_context_chars)
         prompt_idle = False
         busy = None
+        continuation_prompt = ""
         if session:
             session.refresh_status()
             prompt_idle = bool(session.last_prompt_idle)
             busy = bool(session.busy)
+            continuation_prompt = session.last_continuation_prompt
             state = "Working" if busy else "idle"
             self._maybe_memory_save_session_state(session, state, f"{tool_name}_after_delay")
         result["terminal_output_after_delay"] = {
@@ -4282,12 +6290,37 @@ class TerminalAgent:
             "new_output": new_output,
             "snapshot": snapshot,
             "prompt_idle": prompt_idle,
+            "shell_continuation_prompt": bool(continuation_prompt),
+            "continuation_prompt": continuation_prompt,
             "busy": busy,
             "working": bool(busy),
             "state": "working" if busy else "idle",
             "active_app": session.active_app if session else None,
             "active_command": session.active_command if session else None,
         }
+        if session and continuation_prompt and tool_name == "terminal_send_text":
+            result["ok"] = False
+            result.setdefault("error", f"Terminal entered shell continuation prompt ({continuation_prompt}) after terminal_send_text.")
+            result["error_code"] = "shell_continuation_prompt"
+            result["retryable"] = True
+            result["shell_continuation_prompt"] = True
+            result["continuation_prompt"] = continuation_prompt
+            result["recovery_hint"] = self._shell_quote_recovery_hint()
+            pending = self.pending_terminal_verifications.get(session.id)
+            if pending is not None:
+                pending["blocked_by"] = "shell_continuation_prompt"
+                pending["continuation_prompt"] = continuation_prompt
+            await self.emit_llm("shell_continuation_detected", {
+                "tool_name": tool_name,
+                "session_id": session.id,
+                "continuation_prompt": continuation_prompt,
+                "recovery_hint": result["recovery_hint"],
+            })
+        if session and tool_name == "terminal_send_keys":
+            pending = self.pending_terminal_verifications.get(session.id) or {}
+            if pending.get("action") == "terminal_send_keys" and self._control_key_only(pending.get("detail")) and prompt_idle:
+                self._mark_terminal_verified(session.id, f"{tool_name}_after_delay_prompt_idle")
+                result["terminal_output_after_delay"]["verification_auto_resolved"] = True
         await self._broadcast_sessions()
 
     def _resolve_tool_file_path(self, path_value: Any, session_id: Optional[str] = None) -> Tuple[Optional[Path], Dict[str, Any]]:
@@ -4776,9 +6809,15 @@ class TerminalAgent:
                     session.refresh_status()
                     state = "Working" if session.busy else "idle"
                     self._maybe_memory_save_session_state(session, state, "terminal_read")
-                    self._mark_terminal_verified(session.id, "terminal_read")
+                    if not session.last_continuation_prompt:
+                        self._mark_terminal_verified(session.id, "terminal_read")
+                    else:
+                        pending = self.pending_terminal_verifications.get(session.id)
+                        if pending is not None:
+                            pending["blocked_by"] = "shell_continuation_prompt"
+                            pending["continuation_prompt"] = session.last_continuation_prompt
                     await self._broadcast_sessions()
-                    return {"ok": True, **meta, "text": text, "busy": bool(session.busy), "working": bool(session.busy), "state": "working" if session.busy else "idle", "prompt_idle": bool(session.last_prompt_idle), "active_app": session.active_app, "active_command": session.active_command}
+                    return {"ok": True, **meta, "text": text, "busy": bool(session.busy), "working": bool(session.busy), "state": "working" if session.busy else "idle", "prompt_idle": bool(session.last_prompt_idle), "shell_continuation_prompt": bool(session.last_continuation_prompt), "continuation_prompt": session.last_continuation_prompt, "active_app": session.active_app, "active_command": session.active_command, "recovery_hint": self._shell_quote_recovery_hint() if session.last_continuation_prompt else None}
                 finally:
                     lock.release()
 
@@ -4810,12 +6849,21 @@ class TerminalAgent:
                 try:
                     cursor_before = session.terminal.cursor()
                     text_value = str(args["text"])
-                    result = session.terminal.send_text(text_value, bool(args.get("newline", False)))
+                    newline = bool(args.get("newline", False))
+                    session.refresh_status()
+                    if session.last_continuation_prompt:
+                        return self._shell_continuation_result(session, meta)
+                    if newline and (session.last_prompt_idle or (not session.busy and session.active_is_shell)):
+                        shell_safety = self._analyze_shell_text_safety(text_value)
+                        if not bool(shell_safety.get("ok")):
+                            return self._shell_command_incomplete_result(session, meta, shell_safety, text_value)
+                    result = session.terminal.send_text(text_value, newline)
                     session.busy = True
                     session.last_prompt_idle = False
+                    session.last_continuation_prompt = ""
                     preview = text_value.strip().replace("\n", "\\n")[:160]
                     self._maybe_memory_save_session_state(session, "Working", f"terminal_send_text({preview})")
-                    if bool(args.get("newline", False)):
+                    if newline:
                         self._mark_terminal_verification_required(session, "terminal_send_text", preview)
                     await self._broadcast_sessions()
                     return {**result, **meta, "busy": session.busy, "working": True, "state": "working", "prompt_idle": False, "active_app": session.active_app, "active_command": session.active_command, "_terminal_cursor_before": cursor_before}
@@ -4933,6 +6981,7 @@ class TerminalAgent:
                     return self.memory.forget(str(args.get("memory_id", "")))
 
             if name == "finish_task":
+                await self._auto_resolve_terminal_verifications("before_finish_task")
                 blocked = self._finish_blocked_by_unverified_terminal()
                 if blocked:
                     return blocked
@@ -4955,15 +7004,20 @@ HTML = r"""
   <title>TALK — Terminal Agent Linux Kit</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css" />
   <style>
-    :root { color-scheme: dark; }
+    :root { color-scheme: dark; --right-panel-width: 480px; }
     * { box-sizing: border-box; }
     html, body { height: 100%; }
     body { margin: 0; height: 100dvh; background: #111827; color: #e5e7eb; font-family: system-ui, sans-serif; overflow: hidden; }
     header { height: 54px; padding: 12px 16px; border-bottom: 1px solid #374151; display:flex; gap:12px; align-items:center; flex: 0 0 auto; }
     header strong { font-size: 16px; letter-spacing: .04em; }
     .pill { padding: 2px 8px; border-radius: 999px; background:#374151; font-size:12px; }
-    main { display: grid; grid-template-columns: minmax(0, 1fr) 480px; height: calc(100dvh - 54px); min-height: 0; overflow: hidden; }
-    .left { min-width: 0; border-right: 1px solid #374151; display:flex; flex-direction:column; min-height:0; overflow: hidden; }
+    main { display: grid; grid-template-columns: minmax(320px, 1fr) 8px var(--right-panel-width); height: calc(100dvh - 54px); min-height: 0; overflow: hidden; }
+    .left { min-width: 0; display:flex; flex-direction:column; min-height:0; overflow: hidden; }
+    #splitHandle { width:8px; min-width:8px; cursor:col-resize; background:#111827; border-left:1px solid #374151; border-right:1px solid #374151; position:relative; touch-action:none; }
+    #splitHandle::before { content:""; position:absolute; top:50%; left:50%; transform:translate(-50%, -50%); width:2px; height:44px; border-radius:999px; background:#475569; box-shadow:3px 0 0 #334155, -3px 0 0 #334155; }
+    #splitHandle:hover, body.resizing-layout #splitHandle { background:#1e293b; border-color:#60a5fa; }
+    body.resizing-layout { cursor:col-resize; user-select:none; }
+    body.resizing-layout #terminal { pointer-events:none; }
     #terminalTabs { height: 38px; flex: 0 0 auto; display:flex; align-items:flex-end; gap:4px; padding:6px 8px 0 8px; overflow-x:auto; overflow-y:hidden; background:#0b1220; border-bottom:1px solid #374151; }
     .terminal-tab { max-width: 220px; min-width: 112px; height:32px; padding:0 10px; display:flex; align-items:center; gap:7px; border:1px solid #374151; border-bottom-color:#374151; border-radius:10px 10px 0 0; background:#1f2937; color:#cbd5e1; font-size:12px; cursor:pointer; user-select:none; }
     .terminal-tab:hover { background:#263244; color:#fff; }
@@ -5017,14 +7071,18 @@ HTML = r"""
   </header>
   <main>
     <section class="left"><div id="terminalTabs" aria-label="Terminal sessions"></div><div id="terminal"></div></section>
+    <div id="splitHandle" role="separator" aria-label="Resize terminal and LLM panel" aria-orientation="vertical"></div>
     <aside class="right">
       <div class="panel">
         <small>Startup prompt for the agent</small>
         <textarea id="prompt" placeholder="Example: Find files with the SUID bit set."></textarea>
         <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
-          <button id="startBtn">Start agent</button>
-          <button id="stepBtn" style="background:#7c3aed;">Step</button>
+          <button id="agentActionBtn">Start agent</button>
+          <button id="saveBtn" style="background:#0284c7;">Save session</button>
+          <button id="loadBtn" style="background:#0d9488;">Load session</button>
+          <button id="skipBtn" style="background:#d97706;" disabled>Skip generation</button>
           <button id="clearBtn" style="background:#4b5563;">Clear conversation</button>
+          <input id="loadFile" type="file" accept=".json,.talk-session.json,application/json" style="display:none;" />
         </div>
       </div>
       <div id="llmLog" aria-label="LLM conversation"></div>
@@ -5049,12 +7107,50 @@ HTML = r"""
     const agentStatus = document.getElementById('agentStatus');
     const llmLog = document.getElementById('llmLog');
     const terminalTabs = document.getElementById('terminalTabs');
+    const mainEl = document.querySelector('main');
+    const splitHandle = document.getElementById('splitHandle');
+    const skipBtn = document.getElementById('skipBtn');
+    const agentActionBtn = document.getElementById('agentActionBtn');
+    const saveBtn = document.getElementById('saveBtn');
+    const loadBtn = document.getElementById('loadBtn');
+    const loadFile = document.getElementById('loadFile');
+    const RIGHT_PANEL_WIDTH_KEY = 'talk.rightPanelWidth';
+    const MIN_LEFT_WIDTH = 320;
+    const MIN_RIGHT_WIDTH = 320;
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
     const streams = new Map();
     let autoScroll = true;
     let sessions = [];
     let activeSessionId = 'session_1';
+    let activeAssistantStreamId = null;
+    let skipRequestedForStreamId = null;
+    let agentRunning = false;
+    let agentPaused = false;
+    let terminalReplayInProgress = false;
+
+    function updateSkipButton() {
+      const canSkip = !!activeAssistantStreamId && skipRequestedForStreamId !== activeAssistantStreamId;
+      skipBtn.disabled = !canSkip;
+      skipBtn.textContent = activeAssistantStreamId && skipRequestedForStreamId === activeAssistantStreamId ? 'Skip requested...' : 'Skip generation';
+    }
+
+    function updateAgentButtons() {
+      agentActionBtn.disabled = false;
+      if (agentPaused) {
+        agentActionBtn.textContent = 'Resume';
+        agentActionBtn.style.background = '#16a34a';
+      } else if (agentRunning) {
+        agentActionBtn.textContent = 'Pause';
+        agentActionBtn.style.background = '#9333ea';
+      } else {
+        agentActionBtn.textContent = 'Start agent';
+        agentActionBtn.style.background = '#2563eb';
+      }
+      saveBtn.disabled = false;
+      loadBtn.disabled = agentRunning;
+      updateSkipButton();
+    }
 
     llmLog.addEventListener('scroll', () => {
       autoScroll = (llmLog.scrollTop + llmLog.clientHeight) >= (llmLog.scrollHeight - 40);
@@ -5062,7 +7158,90 @@ HTML = r"""
     function scrollBottom(force=false) { if (force || autoScroll) llmLog.scrollTop = llmLog.scrollHeight; }
     function safeSend(obj) { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
     function sendResize() { safeSend({type:'resize', session_id: activeSessionId, cols: term.cols, rows: term.rows}); }
+    function clampRightPanelWidth(width) {
+      const rect = mainEl.getBoundingClientRect();
+      const handleWidth = splitHandle.getBoundingClientRect().width || 8;
+      const maxRight = Math.max(MIN_RIGHT_WIDTH, rect.width - MIN_LEFT_WIDTH - handleWidth);
+      return Math.min(Math.max(Number(width) || MIN_RIGHT_WIDTH, MIN_RIGHT_WIDTH), maxRight);
+    }
+    function currentRightPanelWidth() {
+      const raw = getComputedStyle(document.documentElement).getPropertyValue('--right-panel-width');
+      return parseFloat(raw) || 480;
+    }
+    function setRightPanelWidth(width, persist=false) {
+      const clamped = clampRightPanelWidth(width);
+      document.documentElement.style.setProperty('--right-panel-width', `${clamped}px`);
+      if (persist) localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(Math.round(clamped)));
+      requestAnimationFrame(() => {
+        fitAddon.fit();
+        sendResize();
+      });
+    }
+    function restoreRightPanelWidth() {
+      const saved = Number(localStorage.getItem(RIGHT_PANEL_WIDTH_KEY));
+      if (Number.isFinite(saved) && saved > 0) setRightPanelWidth(saved, false);
+    }
+    function resizeRightPanelFromPointer(clientX, persist=false) {
+      const rect = mainEl.getBoundingClientRect();
+      const handleWidth = splitHandle.getBoundingClientRect().width || 8;
+      setRightPanelWidth(rect.right - clientX - (handleWidth / 2), persist);
+    }
+    function writeTerminalSnapshot(data) {
+      terminalReplayInProgress = true;
+      term.reset();
+      try {
+        term.write(data || '', () => {
+          terminalReplayInProgress = false;
+          sendResize();
+        });
+      } catch (err) {
+        terminalReplayInProgress = false;
+        throw err;
+      }
+    }
     function asTime(ts) { return new Date((ts || Date.now()/1000) * 1000).toLocaleTimeString(); }
+    restoreRightPanelWidth();
+
+    async function saveSnapshotToFile(result) {
+      const snapshot = result && result.snapshot;
+      if (!snapshot) return addAgentLog('error', 'Snapshot response did not include data.');
+      const warning = result.warning || 'Snapshot RAW may contain private data.';
+      if (!confirm(`${warning}\n\nChoose where to save the session file.`)) return;
+      const filename = result.suggested_filename || `talk-session-${Date.now()}.talk-session.json`;
+      const text = JSON.stringify(snapshot, null, 2);
+      if (window.showSaveFilePicker) {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: filename,
+          types: [{ description: 'TALK session JSON', accept: { 'application/json': ['.json', '.talk-session.json'] } }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(text);
+        await writable.close();
+        addAgentLog('info', `Session saved: ${handle.name || filename}`);
+      } else {
+        const blob = new Blob([text], {type:'application/json'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        URL.revokeObjectURL(url);
+        addAgentLog('info', `Session download started: ${filename}`);
+      }
+    }
+
+    async function loadSnapshotFromFile(file) {
+      if (!file) return;
+      if (!confirm('Load this RAW session snapshot? It may contain private data and will replace the current LLM/session state.')) return;
+      const text = await file.text();
+      let snapshot;
+      try {
+        snapshot = JSON.parse(text);
+      } catch (err) {
+        return addAgentLog('error', `Could not parse session JSON: ${err}`);
+      }
+      safeSend({type:'load_session', snapshot});
+    }
 
     function renderTerminalTabs() {
       terminalTabs.innerHTML = '';
@@ -5125,6 +7304,27 @@ HTML = r"""
       if (ev === 'llm_transient_error_retry') return `LLM TRANSIENT ERROR RETRY step=${d.step}: ${d.error || ''} remaining=${d.remaining}`;
       if (ev === 'llm_transient_error_exhausted') return `LLM TRANSIENT ERROR EXHAUSTED step=${d.step}: ${d.error || ''}`;
       if (ev === 'tool_choice_retry') return `TOOL_CHOICE RETRY: backend rejected required, retrying with auto`;
+      if (ev === 'generation_skip_requested') return `SKIP REQUESTED step=${d.step}: current LLM stream will be skipped`;
+      if (ev === 'generation_skipped') return `GENERATION SKIPPED step=${d.step}: discarded ${d.partial_content_chars || 0} content chars and ${d.partial_thinking_chars || 0} thinking chars`;
+      if (ev === 'generation_skip_ignored') return `SKIP IGNORED: ${d.reason || 'no active assistant stream'}`;
+      if (ev === 'generation_skip_nudge_added') return `SKIP NUDGE step=${d.step}: model instructed to pivot after skipped stream`;
+      if (ev === 'agent_pause_requested') return `PAUSE REQUESTED: ${d.action || ''}`;
+      if (ev === 'agent_paused') return `AGENT PAUSED: ${d.reason || ''}`;
+      if (ev === 'agent_resumed') return `AGENT RESUMED`;
+      if (ev === 'session_snapshot_save_started') return `SESSION SAVE STARTED`;
+      if (ev === 'session_snapshot_save_ready') return `SESSION SAVE READY: ${d.suggested_filename || ''}`;
+      if (ev === 'session_snapshot_loaded') return `SESSION LOADED: messages=${d.messages || 0}, terminals=${d.terminal_sessions || 0}`;
+      if (ev === 'session_snapshot_load_failed') return `SESSION LOAD FAILED: ${d.error || ''}`;
+      if (ev === 'terminal_runtime_reattached') return `TERMINAL RUNTIME REATTACHED: ${d.session_id || ''}`;
+      if (ev === 'terminal_runtime_missing') return `TERMINAL RUNTIME MISSING: ${d.reason || d.session_id || ''}`;
+      if (ev === 'control_directive_registered') return `CONTROL DIRECTIVE REGISTERED: ${d.source || ''} ${d.id || ''}`;
+      if (ev === 'control_directive_consumed') return `CONTROL DIRECTIVE CONSUMED: ${d.source || ''} ${d.id || ''}`;
+      if (ev === 'control_directive_expired') return `CONTROL DIRECTIVE EXPIRED: ${d.source || ''} ${d.id || ''}`;
+      if (ev === 'supervisor_review_started') return `SUPERVISOR REVIEW STARTED step=${d.step}: ${d.trigger || ''}`;
+      if (ev === 'supervisor_review_done') return `SUPERVISOR REVIEW DONE step=${d.step}: ${d.decision || ''}`;
+      if (ev === 'supervisor_review_deferred') return `SUPERVISOR REVIEW DEFERRED step=${d.step}: already running`;
+      if (ev === 'supervisor_review_discarded') return `SUPERVISOR REVIEW DISCARDED step=${d.step}: ${d.reason || ''}`;
+      if (ev === 'supervisor_failed') return `SUPERVISOR FAILED step=${d.step}: ${d.error || ''}`;
       if (ev === 'conversation_cleared') return d.message || 'LLM context cleared.';
       if (ev === 'step_limit_override_ignored') return `STEP LIMIT OVERRIDE IGNORED: requested=${d.requested_max_steps}, configured=${d.configured_max_steps}`;
       if (ev === 'max_steps') return `MAX STEPS: ${d.max_steps}`;
@@ -5198,6 +7398,11 @@ HTML = r"""
         contentText: content.querySelector('.content-text'),
         toolText: tool.querySelector('.tool-text'),
         resultText: result.querySelector('.result-text')});
+      if (!isToolExecution) {
+        activeAssistantStreamId = id;
+        skipRequestedForStreamId = null;
+        updateSkipButton();
+      }
       scrollBottom(true);
     }
 
@@ -5217,7 +7422,14 @@ HTML = r"""
       const isToolExecution = data.stream_type === 'tool_execution';
       s.header.textContent = isToolExecution
         ? `TOOL DONE step=${data.step} ${data.tool_name || 'tool'} ok=${data.ok === false ? 'false' : 'true'}`
-        : `STREAM DONE step=${data.step} finish=${data.finish_reason || '?'} chunks=${data.chunks_seen} tool_calls=${data.tool_calls_count || 0}`;
+        : (data.finish_reason === 'skipped'
+          ? `STREAM SKIPPED step=${data.step} chunks=${data.chunks_seen} discarded_from_history=true`
+          : `STREAM DONE step=${data.step} finish=${data.finish_reason || '?'} chunks=${data.chunks_seen} tool_calls=${data.tool_calls_count || 0}`);
+      if (!isToolExecution && id === activeAssistantStreamId) {
+        activeAssistantStreamId = null;
+        skipRequestedForStreamId = null;
+        updateSkipButton();
+      }
       // For tool streams the call/result JSON was already streamed into the card.
       // Do not add another final JSON block, because it repeats the same information in the panel.
       if (!isToolExecution) {
@@ -5240,9 +7452,7 @@ HTML = r"""
       if (msg.type === 'terminal_snapshot') {
         activeSessionId = msg.session_id || activeSessionId;
         renderTerminalTabs();
-        term.reset();
-        term.write(msg.data || '');
-        sendResize();
+        writeTerminalSnapshot(msg.data || '');
       }
       if (msg.type === 'terminal') {
         const sid = msg.session_id || activeSessionId;
@@ -5255,12 +7465,54 @@ HTML = r"""
       if (msg.type === 'llm_stream_start') streamStart(msg.data);
       if (msg.type === 'llm_stream_delta') streamDelta(msg.stream_id, msg.kind, msg.text);
       if (msg.type === 'llm_stream_done') streamDone(msg.stream_id, msg.data);
-      if (msg.type === 'status') agentStatus.textContent = msg.agent_running ? 'agent pracuje' : 'agent idle';
+      if (msg.type === 'session_snapshot') saveSnapshotToFile(msg.result || {}).catch(err => addAgentLog('error', `Save failed: ${err}`));
+      if (msg.type === 'load_session_result') {
+        const r = msg.result || {};
+        if (!r.ok) addAgentLog('error', `Load failed: ${r.error || 'unknown error'}`);
+        else addAgentLog('info', `Session loaded: ${r.messages || 0} messages, ${r.terminal_sessions || 0} terminals`);
+      }
+      if (msg.type === 'status') {
+        agentRunning = !!msg.agent_running;
+        agentPaused = !!msg.agent_paused;
+        agentStatus.textContent = agentPaused ? 'agent paused' : (agentRunning ? 'agent pracuje' : 'agent idle');
+        if (msg.active_llm_stream_id) {
+          activeAssistantStreamId = msg.active_llm_stream_id;
+          if (msg.skip_generation_requested) skipRequestedForStreamId = msg.active_llm_stream_id;
+        } else {
+          activeAssistantStreamId = null;
+          skipRequestedForStreamId = null;
+        }
+        updateAgentButtons();
+      }
     };
 
-    window.addEventListener('resize', () => { fitAddon.fit(); sendResize(); });
-    term.onData(data => safeSend({type:'terminal_input', session_id: activeSessionId, data}));
+    window.addEventListener('resize', () => setRightPanelWidth(currentRightPanelWidth(), false));
+    term.onData(data => {
+      if (terminalReplayInProgress) return;
+      safeSend({type:'terminal_input', session_id: activeSessionId, data});
+    });
     term.onResize(size => safeSend({type:'resize', session_id: activeSessionId, cols:size.cols, rows:size.rows}));
+    let panelResizeActive = false;
+    splitHandle.addEventListener('pointerdown', ev => {
+      ev.preventDefault();
+      panelResizeActive = true;
+      document.body.classList.add('resizing-layout');
+      splitHandle.setPointerCapture(ev.pointerId);
+    });
+    splitHandle.addEventListener('pointermove', ev => {
+      if (!panelResizeActive) return;
+      ev.preventDefault();
+      resizeRightPanelFromPointer(ev.clientX, false);
+    });
+    function stopPanelResize(ev) {
+      if (!panelResizeActive) return;
+      panelResizeActive = false;
+      document.body.classList.remove('resizing-layout');
+      if (ev && splitHandle.hasPointerCapture(ev.pointerId)) splitHandle.releasePointerCapture(ev.pointerId);
+      if (ev) resizeRightPanelFromPointer(ev.clientX, true);
+    }
+    splitHandle.addEventListener('pointerup', stopPanelResize);
+    splitHandle.addEventListener('pointercancel', stopPanelResize);
 
     document.getElementById('chatForm').addEventListener('submit', ev => {
       ev.preventDefault();
@@ -5270,24 +7522,47 @@ HTML = r"""
       if (!text) return;
       safeSend({type:'chat', text});
     });
-    document.getElementById('startBtn').addEventListener('click', () => {
+    agentActionBtn.addEventListener('click', () => {
+      if (agentPaused) {
+        safeSend({type:'resume_agent'});
+        return;
+      }
+      if (agentRunning) {
+        safeSend({type:'pause_agent'});
+        return;
+      }
       const promptEl = document.getElementById('prompt');
       const prompt = promptEl.value.trim();
       if (!prompt) return addAgentLog('error', 'Provide a startup prompt.');
       safeSend({type:'agent_prompt', prompt});
       promptEl.value = '';
     });
-    document.getElementById('stepBtn').addEventListener('click', () => {
-      const promptEl = document.getElementById('prompt');
-      const prompt = promptEl.value.trim();
-      if (prompt) { safeSend({type:'agent_prompt_step', prompt}); promptEl.value = ''; }
-      else { safeSend({type:'agent_step'}); }
+    saveBtn.addEventListener('click', () => safeSend({type:'save_session'}));
+    loadBtn.addEventListener('click', () => loadFile.click());
+    loadFile.addEventListener('change', ev => {
+      const file = ev.target.files && ev.target.files[0];
+      ev.target.value = '';
+      loadSnapshotFromFile(file).catch(err => addAgentLog('error', `Load failed: ${err}`));
+    });
+    skipBtn.addEventListener('click', () => {
+      if (!activeAssistantStreamId) return;
+      skipRequestedForStreamId = activeAssistantStreamId;
+      const s = streams.get(activeAssistantStreamId);
+      if (s && !s.isToolExecution) s.header.textContent += ' — SKIP REQUESTED';
+      updateSkipButton();
+      safeSend({type:'skip_generation'});
     });
     document.getElementById('clearBtn').addEventListener('click', () => {
       llmLog.innerHTML = '';
       streams.clear();
+      activeAssistantStreamId = null;
+      skipRequestedForStreamId = null;
+      agentPaused = false;
+      agentRunning = false;
+      updateAgentButtons();
       safeSend({type:'clear_conversation'});
     });
+    updateAgentButtons();
   </script>
 </body>
 </html>
@@ -5339,6 +7614,12 @@ def make_app(terminal: PtyTerminal, agent: TerminalAgent, hub: WebHub, startup_p
                 await task
             except asyncio.CancelledError:
                 pass
+        if agent.supervisor_task and not agent.supervisor_task.done():
+            agent.supervisor_task.cancel("app_shutdown")
+            try:
+                await agent.supervisor_task
+            except asyncio.CancelledError:
+                pass
         # Stop all managed terminal sessions, not only the primary one.
         for session in list(agent.sessions.values()):
             session.terminal.stop()
@@ -5358,6 +7639,16 @@ def make_app(terminal: PtyTerminal, agent: TerminalAgent, hub: WebHub, startup_p
             "reasoning_effort": agent.cfg.reasoning_effort,
             "memory_enabled": agent.cfg.memory_enabled,
             "memory_items": agent.memory.list_recent(1).get("total_memories", 0) if agent.memory else 0,
+            "root_goal_status": agent.root_goal.status,
+            "root_goal_summary_chars": len(agent.root_goal.goal_summary),
+            "native_tooling_disabled": agent.native_tooling_disabled,
+            "agent_paused": agent.paused,
+            "pause_requested": agent.pause_requested,
+            "active_control_directive_source": agent.control_directives.status(agent.current_agent_step).get("active_source"),
+            "active_control_directive_age_steps": agent.control_directives.status(agent.current_agent_step).get("active_age_steps"),
+            "supervisor_enabled": agent.supervisor.enabled,
+            "supervisor_running": bool(agent.supervisor_task and not agent.supervisor_task.done()),
+            "terminal_backend": agent.terminal_backend,
             "current_session_id": agent.current_session_id,
             "terminal_sessions": [session.info(current=(sid == agent.current_session_id)) for sid, session in agent.sessions.items()],
         })
@@ -5368,7 +7659,7 @@ def make_app(terminal: PtyTerminal, agent: TerminalAgent, hub: WebHub, startup_p
         await ws.send_json(agent._sessions_payload())
         await agent._send_terminal_snapshot(ws, agent.current_session_id, max_chars=20_000)
         await ws.send_json({"type": "llm_history", "events": list(hub.llm_history)})
-        await ws.send_json({"type": "status", "agent_running": agent.running})
+        await ws.send_json(agent._status_payload())
         try:
             while True:
                 msg = await ws.receive_json()
@@ -5408,13 +7699,22 @@ def make_app(terminal: PtyTerminal, agent: TerminalAgent, hub: WebHub, startup_p
                     await agent.add_user_message(str(msg.get("text", "")), source="chat")
                 elif msg_type == "agent_prompt":
                     await agent.add_user_message(str(msg.get("prompt", "")), source="web_start")
-                elif msg_type == "agent_prompt_step":
-                    # A prompt should always run with the configured max_steps.
-                    # Previously this path forced step_limit=1, which produced
-                    # MAX STEPS: 1 and made the agent stop after a single turn.
-                    await agent.add_user_message(str(msg.get("prompt", "")), source="web_step")
-                elif msg_type == "agent_step":
-                    await agent.step_once()
+                elif msg_type == "skip_generation":
+                    await agent.request_skip_generation(source="web")
+                elif msg_type == "pause_agent":
+                    result = await agent.request_pause(source="web")
+                    await ws.send_json({"type": "pause_result", "result": result})
+                elif msg_type == "resume_agent":
+                    result = await agent.resume_agent(source="web")
+                    await ws.send_json({"type": "resume_result", "result": result})
+                elif msg_type == "save_session":
+                    result = await agent.save_session_snapshot(source="web")
+                    await ws.send_json({"type": "session_snapshot", "result": result})
+                elif msg_type == "load_session":
+                    result = await agent.load_session_snapshot(msg.get("snapshot"), source="web")
+                    await ws.send_json({"type": "load_session_result", "result": result})
+                    if result.get("ok"):
+                        await agent._send_terminal_snapshot(ws, agent.current_session_id, max_chars=20_000)
                 elif msg_type == "clear_conversation":
                     await agent.reset_conversation()
                 else:
@@ -5443,6 +7743,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--shell", default=os.getenv("SHELL", "/bin/bash"))
     parser.add_argument("--cwd", default=os.getcwd())
+    parser.add_argument(
+        "--terminal-backend",
+        choices=["auto", "pty", "tmux"],
+        default=os.getenv("TALK_TERMINAL_BACKEND", "auto"),
+        help="Terminal runtime backend. auto uses tmux when available so sessions can be reattached from saved snapshots.",
+    )
     parser.add_argument("--prompt", default=None, help="Startup prompt; if omitted, provide it in the UI")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-steps", type=int, default=40)
@@ -5465,6 +7771,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--memory-enabled", action=argparse.BooleanOptionalAction, default=True, help="Enable small session RAG memory tools and automatic memory context injection.")
     parser.add_argument("--memory-max-items", type=int, default=200, help="Maximum number of facts kept in session memory.")
     parser.add_argument("--memory-context-items", type=int, default=5, help="How many relevant memory items to attach automatically to each LLM request.")
+    parser.add_argument("--supervisor-enabled", action=argparse.BooleanOptionalAction, default=True, help="Enable the passive supervisor that can add short course-correction directives.")
+    parser.add_argument("--no-supervisor", dest="supervisor_enabled", action="store_false", help="Disable the passive supervisor.")
+    parser.add_argument("--supervisor-interval-steps", type=int, default=5, help="Run the passive supervisor after this many completed agent steps.")
+    parser.add_argument("--supervisor-timeout-seconds", type=float, default=8.0, help="Maximum time for one background supervisor review before it is ignored.")
+    parser.add_argument("--control-directive-ttl-steps", type=int, default=5, help="How many agent steps a human/supervisor control directive remains active.")
     parser.add_argument("--max-request-chars", type=int, default=60000, help="Approximate character budget for the full request sent to the LLM; older history is compacted when this is exceeded.")
     parser.add_argument("--compact-keep-recent-messages", type=int, default=30, help="How many newest conversation messages to keep verbatim before inserting a compacted-history summary.")
     parser.add_argument("--compact-tool-result-chars", type=int, default=4000, help="Maximum size of large strings inside tool results in the request copy sent to the LLM.")
@@ -5500,16 +7811,30 @@ def main() -> None:
             args.model = os.getenv("OLLAMA_MODEL", os.getenv("FASTFLOWLM_MODEL", "qwen3.5:9b"))
         else:
             args.model = os.getenv("FASTFLOWLM_MODEL", "qwen3.5:9b")
+    requested_terminal_backend = (args.terminal_backend or "auto").strip().lower()
+    if requested_terminal_backend == "auto":
+        terminal_backend = "tmux" if PtyTerminal.tmux_available() else "pty"
+    else:
+        terminal_backend = requested_terminal_backend
+    if terminal_backend == "tmux" and not PtyTerminal.tmux_available():
+        logging.warning("tmux backend requested but tmux is not available; falling back to pty")
+        terminal_backend = "pty"
+    terminal_run_id = f"talk_{uuid.uuid4().hex[:10]}"
     log_dir = Path(args.log_dir)
     setup_logging(log_dir)
-    logging.info("Starting %s with provider=%s model=%s base_url=%s shell=%s cwd=%s reasoning_effort=%s memory_enabled=%s", APP_FULL_NAME, args.api_provider, args.model, args.base_url, args.shell, args.cwd, args.reasoning_effort, args.memory_enabled)
+    logging.info("Starting %s with provider=%s model=%s base_url=%s shell=%s cwd=%s terminal_backend=%s reasoning_effort=%s memory_enabled=%s", APP_FULL_NAME, args.api_provider, args.model, args.base_url, args.shell, args.cwd, terminal_backend, args.reasoning_effort, args.memory_enabled)
     if args.api_provider == "ollama":
         logging.info("Run command hint: ollama serve; ollama pull %s", shlex.quote(args.model))
     else:
         logging.info("Run command hint: flm serve %s", shlex.quote(args.model))
 
     hub = WebHub()
-    terminal = PtyTerminal(shell=args.shell, cwd=args.cwd)
+    terminal = PtyTerminal(
+        shell=args.shell,
+        cwd=args.cwd,
+        runtime_backend=terminal_backend,
+        tmux_name=f"{terminal_run_id}_session_1" if terminal_backend == "tmux" else None,
+    )
     convo_log = JsonlLogger(log_dir / "llm_conversation.jsonl")
     memory = SessionMemory(max_items=max(1, args.memory_max_items), log_path=log_dir / "session_memory.jsonl") if args.memory_enabled else None
     agent = TerminalAgent(
@@ -5533,6 +7858,12 @@ def main() -> None:
             compact_tool_result_chars=max(500, min(args.compact_tool_result_chars, 50_000)),
             reasoning_effort=args.reasoning_effort,
             flm_tools_mode=args.flm_tools_mode,
+            terminal_backend=terminal_backend,
+            terminal_run_id=terminal_run_id,
+            supervisor_enabled=bool(args.supervisor_enabled),
+            supervisor_interval_steps=max(1, args.supervisor_interval_steps),
+            supervisor_timeout_seconds=max(3.0, args.supervisor_timeout_seconds),
+            control_directive_ttl_steps=max(1, args.control_directive_ttl_steps),
         ),
         terminal=terminal,
         hub=hub,

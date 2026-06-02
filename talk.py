@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 TALK — Terminal Agent Linux Kit
-v1.2
+v1.3
 
 A single-file terminal agent for FastFlowLM / OpenAI-compatible APIs and native Ollama API.
 

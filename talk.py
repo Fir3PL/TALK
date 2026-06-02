@@ -2351,19 +2351,36 @@ class SupervisorManager:
 
     VALID_DECISIONS = {"no_action", "add_directive", "replace_directive", "mark_consumed", "keep_directive"}
 
-    def __init__(self, enabled: bool = True, interval_steps: int = 5, timeout_seconds: float = 8.0) -> None:
+    def __init__(self, enabled: bool = True, interval_steps: int = 5, timeout_seconds: float = 0.0, timeout_cooldown_steps: int = 10) -> None:
         self.enabled = bool(enabled)
         self.interval_steps = max(1, int(interval_steps or 5))
-        self.timeout_seconds = max(3.0, float(timeout_seconds or 8.0))
+        self.timeout_seconds = max(0.0, float(timeout_seconds or 0.0))
+        self.timeout_cooldown_steps = max(0, int(timeout_cooldown_steps or 0))
         self.last_review_step = 0
         self.last_decision: Dict[str, Any] = {}
         self.last_failure_at: Optional[float] = None
+        self.last_timeout_step = 0
+        self.timeout_count = 0
+
+    def has_timeout(self) -> bool:
+        return self.timeout_seconds > 0
 
     def should_review_periodic(self, step: int) -> bool:
         if not self.enabled or step <= 1:
             return False
         completed_steps = int(step) - 1
         return completed_steps > 0 and completed_steps % self.interval_steps == 0 and self.last_review_step < completed_steps
+
+    def timeout_cooldown_remaining(self, step: int) -> int:
+        if not self.last_timeout_step or self.timeout_cooldown_steps <= 0:
+            return 0
+        elapsed = max(0, int(step or 0) - int(self.last_timeout_step))
+        return max(0, int(self.timeout_cooldown_steps) - elapsed)
+
+    def record_timeout(self, step: int) -> None:
+        self.last_failure_at = time.time()
+        self.last_timeout_step = int(step or 0)
+        self.timeout_count += 1
 
     @staticmethod
     def _extract_json_object(text: str) -> Dict[str, Any]:
@@ -2438,6 +2455,7 @@ class SupervisorManager:
         ]
 
     async def _call_model(self, agent: Any, messages: List[Dict[str, Any]]) -> str:
+        request_timeout = self.timeout_seconds if self.has_timeout() else None
         if agent.api_provider == "ollama" and not agent._ollama_base_url_is_openai_compat():
             payload = {
                 "model": agent.cfg.model,
@@ -2449,18 +2467,19 @@ class SupervisorManager:
             headers = {"Content-Type": "application/json"}
             if agent.cfg.api_key:
                 headers["Authorization"] = f"Bearer {agent.cfg.api_key}"
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=request_timeout) as client:
                 response = await client.post(agent._ollama_chat_url(), headers=headers, json=payload)
                 if response.status_code == 404:
-                    compat_client = AsyncOpenAI(base_url=agent._ollama_openai_base_url(), api_key=agent.cfg.api_key or "ollama")
-                    compat_response = await asyncio.wait_for(
-                        compat_client.chat.completions.create(
-                            model=agent.cfg.model,
-                            messages=agent._openai_compatible_request_messages(messages),
-                            temperature=0,
-                            stream=False,
-                        ),
-                        timeout=self.timeout_seconds,
+                    compat_client = AsyncOpenAI(
+                        base_url=agent._ollama_openai_base_url(),
+                        api_key=agent.cfg.api_key or "ollama",
+                        timeout=request_timeout,
+                    )
+                    compat_response = await compat_client.chat.completions.create(
+                        model=agent.cfg.model,
+                        messages=agent._openai_compatible_request_messages(messages),
+                        temperature=0,
+                        stream=False,
                     )
                     return agent._chat_completion_content(compat_response)
                 response.raise_for_status()
@@ -2468,19 +2487,18 @@ class SupervisorManager:
                 message = data.get("message") or {}
                 return str(message.get("content") or data.get("response") or "")
         if agent.api_provider == "ollama":
-            client = AsyncOpenAI(base_url=agent._ollama_openai_base_url(), api_key=agent.cfg.api_key or "ollama")
+            client = AsyncOpenAI(
+                base_url=agent._ollama_openai_base_url(),
+                api_key=agent.cfg.api_key or "ollama",
+                timeout=request_timeout,
+            )
         else:
-            if agent.client is None:
-                raise RuntimeError("OpenAI-compatible client is not initialized")
-            client = agent.client
-        response = await asyncio.wait_for(
-            client.chat.completions.create(
-                model=agent.cfg.model,
-                messages=agent._openai_compatible_request_messages(messages),
-                temperature=0,
-                stream=False,
-            ),
-            timeout=self.timeout_seconds,
+            client = AsyncOpenAI(base_url=agent.cfg.base_url, api_key=agent.cfg.api_key or "EMPTY", timeout=request_timeout)
+        response = await client.chat.completions.create(
+            model=agent.cfg.model,
+            messages=agent._openai_compatible_request_messages(messages),
+            temperature=0,
+            stream=False,
         )
         return agent._chat_completion_content(response)
 
@@ -2505,9 +2523,12 @@ class SupervisorManager:
             "enabled": bool(self.enabled),
             "interval_steps": int(self.interval_steps),
             "timeout_seconds": float(self.timeout_seconds),
+            "timeout_cooldown_steps": int(self.timeout_cooldown_steps),
             "last_review_step": int(self.last_review_step),
             "last_decision": to_jsonable(self.last_decision),
             "last_failure_at": self.last_failure_at,
+            "last_timeout_step": int(self.last_timeout_step),
+            "timeout_count": int(self.timeout_count),
         }
 
     def load_snapshot(self, data: Dict[str, Any]) -> None:
@@ -2516,6 +2537,8 @@ class SupervisorManager:
         self.last_review_step = int(data.get("last_review_step") or 0)
         self.last_decision = dict(data.get("last_decision") or {})
         self.last_failure_at = data.get("last_failure_at")
+        self.last_timeout_step = int(data.get("last_timeout_step") or 0)
+        self.timeout_count = int(data.get("timeout_count") or 0)
 
 
 class SessionSnapshotManager:
@@ -2663,6 +2686,7 @@ class AgentConfig:
     supervisor_enabled: bool
     supervisor_interval_steps: int
     supervisor_timeout_seconds: float
+    supervisor_timeout_cooldown_steps: int
     control_directive_ttl_steps: int
 
 
@@ -2694,7 +2718,8 @@ class TerminalAgent:
         self.supervisor = SupervisorManager(
             enabled=bool(cfg.supervisor_enabled),
             interval_steps=max(1, int(cfg.supervisor_interval_steps or 5)),
-            timeout_seconds=max(3.0, float(cfg.supervisor_timeout_seconds or 8.0)),
+            timeout_seconds=max(0.0, float(cfg.supervisor_timeout_seconds or 0.0)),
+            timeout_cooldown_steps=max(0, int(cfg.supervisor_timeout_cooldown_steps or 10)),
         )
         self.supervisor_pending_reasons: List[str] = []
         self.supervisor_task: Optional[asyncio.Task[Any]] = None
@@ -2736,6 +2761,7 @@ class TerminalAgent:
             "active_control_directive_age_steps": directive_status.get("active_age_steps"),
             "supervisor_enabled": bool(self.supervisor.enabled),
             "supervisor_running": bool(self.supervisor_task and not self.supervisor_task.done()),
+            "supervisor_timeout_cooldown_remaining_steps": self.supervisor.timeout_cooldown_remaining(self._current_control_step()),
         }
 
     def _skip_requested_for_stream(self, stream_id: str) -> bool:
@@ -3507,6 +3533,19 @@ class TerminalAgent:
         should_run = bool(force or self.supervisor_pending_reasons or self.supervisor.should_review_periodic(step))
         if not should_run:
             return
+        cooldown_remaining = self.supervisor.timeout_cooldown_remaining(step)
+        if cooldown_remaining > 0:
+            pending_reasons = list(self.supervisor_pending_reasons)
+            self.supervisor_pending_reasons.clear()
+            if force or pending_reasons:
+                await self.emit_llm("supervisor_review_skipped", {
+                    "step": step,
+                    "trigger": trigger,
+                    "pending_reasons": pending_reasons,
+                    "reason": "timeout_cooldown_active",
+                    "cooldown_remaining_steps": cooldown_remaining,
+                })
+            return
         reasons = [trigger] + list(self.supervisor_pending_reasons)
         self.supervisor_pending_reasons.clear()
         joined_trigger = ",".join(dict.fromkeys(str(r) for r in reasons if r))[:500]
@@ -3537,13 +3576,24 @@ class TerminalAgent:
                 })
                 return
             await self._apply_supervisor_decision(decision, step)
+        except TimeoutError as exc:
+            self.supervisor.record_timeout(step)
+            await self.emit_llm("supervisor_timeout", {
+                "step": step,
+                "trigger": trigger,
+                "error": repr(exc),
+                "timeout_seconds": self.supervisor.timeout_seconds,
+                "cooldown_steps": self.supervisor.timeout_cooldown_steps,
+                "next_review_after_step": step + self.supervisor.timeout_cooldown_steps,
+                "action": "Supervisor review timed out and was ignored; the main agent continues without waiting.",
+            })
         except Exception as exc:
             self.supervisor.last_failure_at = time.time()
             await self.emit_llm("supervisor_failed", {
                 "step": step,
                 "trigger": trigger,
                 "error": repr(exc),
-                "traceback": traceback.format_exc()[-4000:],
+                "traceback": traceback.format_exc()[-2000:],
             })
         finally:
             current = asyncio.current_task()
@@ -7324,6 +7374,8 @@ HTML = r"""
       if (ev === 'supervisor_review_done') return `SUPERVISOR REVIEW DONE step=${d.step}: ${d.decision || ''}`;
       if (ev === 'supervisor_review_deferred') return `SUPERVISOR REVIEW DEFERRED step=${d.step}: already running`;
       if (ev === 'supervisor_review_discarded') return `SUPERVISOR REVIEW DISCARDED step=${d.step}: ${d.reason || ''}`;
+      if (ev === 'supervisor_review_skipped') return `SUPERVISOR REVIEW SKIPPED step=${d.step}: ${d.reason || ''}`;
+      if (ev === 'supervisor_timeout') return `SUPERVISOR TIMEOUT step=${d.step}: cooldown=${d.cooldown_steps || 0} steps`;
       if (ev === 'supervisor_failed') return `SUPERVISOR FAILED step=${d.step}: ${d.error || ''}`;
       if (ev === 'conversation_cleared') return d.message || 'LLM context cleared.';
       if (ev === 'step_limit_override_ignored') return `STEP LIMIT OVERRIDE IGNORED: requested=${d.requested_max_steps}, configured=${d.configured_max_steps}`;
@@ -7648,6 +7700,7 @@ def make_app(terminal: PtyTerminal, agent: TerminalAgent, hub: WebHub, startup_p
             "active_control_directive_age_steps": agent.control_directives.status(agent.current_agent_step).get("active_age_steps"),
             "supervisor_enabled": agent.supervisor.enabled,
             "supervisor_running": bool(agent.supervisor_task and not agent.supervisor_task.done()),
+            "supervisor_timeout_cooldown_remaining_steps": agent.supervisor.timeout_cooldown_remaining(agent.current_agent_step),
             "terminal_backend": agent.terminal_backend,
             "current_session_id": agent.current_session_id,
             "terminal_sessions": [session.info(current=(sid == agent.current_session_id)) for sid, session in agent.sessions.items()],
@@ -7774,7 +7827,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--supervisor-enabled", action=argparse.BooleanOptionalAction, default=True, help="Enable the passive supervisor that can add short course-correction directives.")
     parser.add_argument("--no-supervisor", dest="supervisor_enabled", action="store_false", help="Disable the passive supervisor.")
     parser.add_argument("--supervisor-interval-steps", type=int, default=5, help="Run the passive supervisor after this many completed agent steps.")
-    parser.add_argument("--supervisor-timeout-seconds", type=float, default=8.0, help="Maximum time for one background supervisor review before it is ignored.")
+    parser.add_argument("--supervisor-timeout-seconds", type=float, default=0.0, help="Maximum time for one background supervisor review before it is ignored. Use 0 to disable supervisor timeouts.")
+    parser.add_argument("--supervisor-timeout-cooldown-steps", type=int, default=10, help="How many agent steps to skip supervisor reviews after a supervisor timeout.")
     parser.add_argument("--control-directive-ttl-steps", type=int, default=5, help="How many agent steps a human/supervisor control directive remains active.")
     parser.add_argument("--max-request-chars", type=int, default=60000, help="Approximate character budget for the full request sent to the LLM; older history is compacted when this is exceeded.")
     parser.add_argument("--compact-keep-recent-messages", type=int, default=30, help="How many newest conversation messages to keep verbatim before inserting a compacted-history summary.")
@@ -7862,7 +7916,8 @@ def main() -> None:
             terminal_run_id=terminal_run_id,
             supervisor_enabled=bool(args.supervisor_enabled),
             supervisor_interval_steps=max(1, args.supervisor_interval_steps),
-            supervisor_timeout_seconds=max(3.0, args.supervisor_timeout_seconds),
+            supervisor_timeout_seconds=max(0.0, args.supervisor_timeout_seconds),
+            supervisor_timeout_cooldown_steps=max(0, args.supervisor_timeout_cooldown_steps),
             control_directive_ttl_steps=max(1, args.control_directive_ttl_steps),
         ),
         terminal=terminal,

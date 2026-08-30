@@ -1,3 +1,5 @@
+
+
 # TALK — Terminal Agent Linux Kit
 
 TALK is a single-file terminal agent runtime with a browser UI, a shared xterm.js terminal, native tool/function calling, multi-session terminal control, session memory, streaming LLM output, and optional session snapshot/restore support.
@@ -260,7 +262,7 @@ TALK can be configured with CLI flags or environment variables.
 
 ## Web UI controls
 
-- **Start agent** starts a new agent run from the prompt box.
+- **Start** starts a new agent run from the prompt box.
 - **Pause** requests the active run to pause without clearing conversation or terminal state.
 - **Resume** continues a paused run from the current in-memory state.
 - **Save session** exports a raw `.talk-session.json` snapshot.
